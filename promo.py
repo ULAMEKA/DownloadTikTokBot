@@ -6,7 +6,7 @@ AD_DISPLAY_SECONDS = 5
 BOT_USERNAME = "@dwlttbot"
 BOT_PROMO_HTML = (
     f"💡 В любом чате введите: <code>{BOT_USERNAME} *ссылка*</code> — "
-    "и видео отправится прямо в чат"
+    "и материал отправится прямо в чат"
 )
 TELEGRAM_PROFILE = "@polarisim"
 TELEGRAM_PROFILE_LINK = '<a href="tg://resolve?domain=polarisim">@polarisim</a>'
@@ -31,6 +31,6 @@ def loading_placeholder_caption(position: int | None = None) -> str:
         else ""
     )
     return (
-        f"⏳ <b>Скачиваю видео…</b>{queue_position}\n\n"
+        f"⏳ <b>Загружаю материалы…</b>{queue_position}\n\n"
         f"{AD_PLACEHOLDER_HTML}\n\n{BOT_PROMO_HTML}"
     )

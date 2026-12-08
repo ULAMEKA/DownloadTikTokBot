@@ -1,13 +1,24 @@
 import unittest
-from unittest.mock import AsyncMock, patch
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 import promo
 import services.queue as queue
 from db.session import engine
 from utils.logging_config import configure_logging
+from utils.telegram_api import create_bot_api_session
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    def test_local_bot_api_session_uses_configured_endpoint(self):
+        self.assertIsNone(create_bot_api_session(""))
+        session = create_bot_api_session("http://127.0.0.1:8081/")
+        self.assertTrue(session.api.is_local)
+        self.assertEqual(
+            session.api.api_url("bot-token", "sendVideo"),
+            "http://127.0.0.1:8081/botbot-token/sendVideo",
+        )
+
     def test_uncached_ad_delay_is_five_seconds(self):
         self.assertEqual(promo.AD_DISPLAY_SECONDS, 5)
 
@@ -40,6 +51,18 @@ class RuntimeConfigTests(unittest.TestCase):
 
 
 class CachedDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_file_upload_gets_extended_request_timeout(self):
+        bot = Mock(edit_message_media=AsyncMock(return_value=Mock(video=None)))
+        with patch.object(queue, "LOCAL_BOT_API_URL", "http://127.0.0.1:8081"):
+            await queue._deliver_video(
+                bot, "123", None, file_id=None, video_path=Path("video.mp4"),
+                placeholder_message_id=12,
+            )
+        self.assertEqual(
+            bot.edit_message_media.await_args.kwargs["request_timeout"],
+            queue.LOCAL_UPLOAD_TIMEOUT_SECONDS,
+        )
+
     async def test_cached_delivery_without_placeholder_requests_no_sleep(self):
         class BotStub:
             async def send_video(self, **kwargs):

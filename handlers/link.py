@@ -15,9 +15,13 @@ from caption import source_link
 from db.models import DownloadQueue, MusicRequest
 from promo import AD_PLACEHOLDER_IMAGE, loading_placeholder_caption
 from services.queue import (
+    AUDIO_ONLY_MODE,
+    CONVERTED_DOWNLOAD_MODES,
     QUEUE_LIMIT_MESSAGE,
     MUSIC_JOB_PREFIX,
     MUSIC_PAGE_PREFIX,
+    VIDEO_NOTE_MAX_SECONDS,
+    VIDEO_NOTE_MODE,
     enqueue_download,
     hold_placeholder,
     inspect_media,
@@ -35,6 +39,7 @@ from utils.links import (
     canonicalize_video_url,
     find_video_url,
     is_downloadable_video_url,
+    uses_post_downloader,
 )
 
 link = Router()
@@ -221,16 +226,14 @@ async def _start_pending_download(
 @link.message(F.text.regexp(SUPPORTED_URL_RE, mode="search"), F.chat.type == ChatType.PRIVATE)
 async def handle_video_link_private(message: Message):
     url = await _video_url_from_text(message.text or "")
-    if url is None:
-        return
-    if not is_downloadable_video_url(url):
-        await message.answer("Не удаётся загрузить видео.")
+    if url is None or not is_downloadable_video_url(url):
+        await message.answer("Пришли ссылку на отдельную публикацию или ролик.")
         return
 
     token = uuid.uuid4().hex
     _store_pending(token, PendingDownload(message.chat.id, url))
     await message.answer(
-        f"Как загрузить видео?\n\n{source_link(url)}",
+        f"Как загрузить {'публикацию' if uses_post_downloader(url) else 'видео'}?\n\n{source_link(url)}",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(
@@ -251,6 +254,16 @@ async def handle_video_link_private(message: Message):
                 text="🙈 Без описания, под спойлером",
                 callback_data=f"download:no_description_spoiler:{token}",
             )],
+            [
+                InlineKeyboardButton(
+                    text=f"🔘 Кружок (до {VIDEO_NOTE_MAX_SECONDS} с)",
+                    callback_data=f"download:{VIDEO_NOTE_MODE}:{token}",
+                ),
+                InlineKeyboardButton(
+                    text="🎧 Только звук",
+                    callback_data=f"download:{AUDIO_ONLY_MODE}:{token}",
+                ),
+            ],
             [InlineKeyboardButton(
                 text="🎵 Распознать музыку",
                 callback_data=f"{MUSIC_JOB_PREFIX}{token}",
@@ -271,7 +284,10 @@ async def handle_download_option(callback: CallbackQuery, session: AsyncSession,
         return
     _, mode, token = parts
     pending = _pending.get(token)
-    if mode not in ("normal", "no_description", "spoiler", "no_description_spoiler") or pending is None:
+    if pending is None or mode not in (
+        "normal", "no_description", "spoiler", "no_description_spoiler",
+        *CONVERTED_DOWNLOAD_MODES,
+    ):
         await callback.answer("Ссылка устарела. Отправьте её ещё раз.", show_alert=True)
         return
     if callback.from_user.id != pending.user_id:
@@ -284,6 +300,12 @@ async def handle_download_option(callback: CallbackQuery, session: AsyncSession,
 
     await callback.answer()
     pending.mode = mode
+    if mode in CONVERTED_DOWNLOAD_MODES or uses_post_downloader(pending.url):
+        await _start_pending_download(
+            callback, session, token, pending, callback_answered=True,
+        )
+        return
+
     without_description = mode in ("no_description", "no_description_spoiler")
     has_spoiler = mode in ("spoiler", "no_description_spoiler")
     if await try_deliver_cached_video(
@@ -468,7 +490,7 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
     if url is None or not is_downloadable_video_url(url):
         return
 
-    if await try_deliver_cached_video(
+    if not uses_post_downloader(url) and await try_deliver_cached_video(
         bot,
         session,
         url,
@@ -520,4 +542,4 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
 
 @link.message(F.chat.type == ChatType.PRIVATE)
 async def handle_unsupported_link(message: Message, state: FSMContext):
-    await message.answer("Пришли ссылку на TikTok или Reels.")
+    await message.answer("Пришли ссылку на публикацию или ролик, например из TikTok, Instagram, X, Threads или YouTube.")

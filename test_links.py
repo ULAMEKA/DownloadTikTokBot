@@ -3,7 +3,13 @@ from unittest.mock import patch
 
 from gallery_dl.extractor.message import Message as GalleryMessage
 
-from utils.links import cache_media_id, canonicalize_video_url, clean_video_url, find_video_url
+from utils.links import (
+    cache_media_id,
+    canonicalize_video_url,
+    clean_video_url,
+    find_video_url,
+    uses_post_downloader,
+)
 
 
 class LinkCleanupTests(unittest.TestCase):
@@ -52,6 +58,46 @@ class LinkCleanupTests(unittest.TestCase):
 
     def test_cache_media_id_rejects_unrelated_supported_urls(self):
         self.assertIsNone(cache_media_id("https://www.tiktok.com/@creator/live"))
+
+    def test_supported_post_links(self):
+        examples = (
+            ("https://X.com/user/status/123?s=20", "https://x.com/user/status/123"),
+            ("https://twitter.com/i/web/status/123/photo/1", "https://twitter.com/i/web/status/123/photo/1"),
+            ("https://threads.net/@user/post/ABC_123?xmt=abc", "https://www.threads.com/@user/post/ABC_123"),
+            ("youtube.com/watch?v=dQw4w9WgXcQ&list=PL123", "https://youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("https://youtu.be/dQw4w9WgXcQ?t=12", "https://youtu.be/dQw4w9WgXcQ"),
+            ("https://facebook.com/photo.php?fbid=123&id=456", "https://facebook.com/photo.php?fbid=123"),
+            ("https://reddit.com/r/videos/comments/abc123/title/", "https://reddit.com/r/videos/comments/abc123/title/"),
+            ("https://vkvideo.ru/video-42_123", "https://vkvideo.ru/video-42_123"),
+            ("https://pinterest.com/pin/123456/", "https://pinterest.com/pin/123456/"),
+            ("https://bsky.app/profile/a.example/post/abc123", "https://bsky.app/profile/a.example/post/abc123"),
+            ("https://vimeo.com/123/example", "https://vimeo.com/123/example"),
+            ("https://soundcloud.com/artist/track", "https://soundcloud.com/artist/track"),
+            ("https://instagram.com/p/ABC_123", "https://instagram.com/p/ABC_123"),
+            ("https://tiktok.com/@author/photo/123", "https://tiktok.com/@author/photo/123"),
+        )
+        for raw, expected in examples:
+            with self.subTest(raw=raw):
+                self.assertEqual(find_video_url(f"Смотри {raw}."), expected)
+                self.assertTrue(uses_post_downloader(expected))
+
+    def test_profiles_playlists_and_spoofed_urls_are_rejected(self):
+        for url in (
+            "https://x.com/user",
+            "https://www.threads.com/@user",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://soundcloud.com/artist/sets",
+            "https://x.com.example.org/user/status/123",
+            "https://example.org/x.com/user/status/123",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(find_video_url(url))
+
+    def test_profile_before_post_does_not_hide_downloadable_link(self):
+        self.assertEqual(
+            find_video_url("https://x.com/user https://x.com/user/status/123"),
+            "https://x.com/user/status/123",
+        )
 
 
 if __name__ == "__main__":

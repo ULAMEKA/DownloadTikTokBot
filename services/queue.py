@@ -14,15 +14,26 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
-from typing import Awaitable, Callable, Sequence, TypeVar
+from typing import Awaitable, Callable, Iterator, Sequence, TypeVar
+from urllib.parse import urlsplit
 
 import imageio_ffmpeg
 import yt_dlp
 from aiogram import Bot, html
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaVideo
+from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import (
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaAnimation,
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+)
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,7 +59,28 @@ from services.media_cache import (
     media_identity_from_source,
     upsert_cached_video,
 )
+from services.post_media import (
+    AUDIO_EXTENSIONS,
+    DOCUMENT_EXTENSIONS,
+    MAX_POST_ATTACHMENTS,
+    MAX_POST_FILE_BYTES,
+    PHOTO_EXTENSIONS,
+    POST_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    DownloadedPost,
+    PostUnavailableError,
+    VideoTooLargeError,
+    download_gallery_post,
+    download_threads_post,
+)
+from utils.links import is_threads_url, uses_post_downloader
 from utils.media_cookies import cookie_files_for_url
+from utils.telegram_api import (
+    LOCAL_BOT_API_URL,
+    LOCAL_UPLOAD_TIMEOUT_SECONDS,
+    MAX_SOURCE_VIDEO_BYTES,
+    MAX_TELEGRAM_UPLOAD_BYTES as MAX_TELEGRAM_PART_BYTES,
+)
 
 BASE_DIR = Path(__file__).parent
 PARENT_DIR = BASE_DIR.parent
@@ -70,8 +102,11 @@ _IMAGE_EXTENSIONS = {".avif", ".jpeg", ".jpg", ".png", ".webp"}
 _AUDIO_EXTENSIONS = {".aac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"}
 _VIDEO_EXTENSIONS = {".m4v", ".mkv", ".mov", ".mp4", ".webm"}
 DEFAULT_FORMAT = "bestvideo*+bestaudio/best"
-MAX_SOURCE_VIDEO_BYTES = 1_000_000_000
-MAX_TELEGRAM_PART_BYTES = 48_000_000
+VIDEO_NOTE_MODE = "video_note"
+AUDIO_ONLY_MODE = "audio"
+CONVERTED_DOWNLOAD_MODES = (VIDEO_NOTE_MODE, AUDIO_ONLY_MODE)
+VIDEO_NOTE_MAX_SECONDS = 60
+VIDEO_NOTE_SIZE = 384
 MAX_MEDIA_GROUP_PARTS = 10
 MEDIA_GROUP_TIMEOUT_PER_PART_SECONDS = 120
 MAX_QUALITY_OPTIONS = 6
@@ -190,6 +225,12 @@ class QueueJob:
     enqueued_at: datetime | None
 
     @property
+    def direct_mode(self) -> str | None:
+        if self.inline_message_id and self.inline_message_id.startswith("direct:"):
+            return self.inline_message_id.removeprefix("direct:")
+        return None
+
+    @property
     def is_music(self) -> bool:
         return bool(
             self.inline_message_id
@@ -283,6 +324,7 @@ class JobStageMetrics:
                 "audio_to_aac",
                 "rejected_no_fast_h264",
                 "slideshow_encode",
+                *CONVERTED_DOWNLOAD_MODES,
             }
             else "unknown"
         )
@@ -337,10 +379,6 @@ MusicTrack = tuple[int, str, str]
 _FinalizationResult = TypeVar("_FinalizationResult")
 
 
-class VideoTooLargeError(Exception):
-    pass
-
-
 class VideoSplitError(Exception):
     def __init__(self, message: str = "Не удалось разделить видео", *, attempts: int = 0):
         super().__init__(message)
@@ -349,6 +387,21 @@ class VideoSplitError(Exception):
 
 class MissingAudioError(Exception):
     pass
+
+
+class ConvertedMediaTooLargeError(Exception):
+    pass
+
+
+def _source_video_too_large(size: int | None) -> bool:
+    return size is not None and size > MAX_SOURCE_VIDEO_BYTES
+
+
+def _source_size_limit_message() -> str:
+    limit_gb = MAX_SOURCE_VIDEO_BYTES // 1_000_000_000
+    if limit_gb == 1:
+        return "❌ Видео больше 1 ГБ. Попробуйте другое видео или повторите позже."
+    return f"❌ Видео больше {limit_gb} ГБ. Выберите ролик меньшего размера."
 
 
 class PartialVideoDeliveryError(Exception):
@@ -638,7 +691,7 @@ def _quality_options(formats: object) -> list[VideoQuality]:
         filesize = _to_int(item.get("filesize") or item.get("filesize_approx"))
         if filesize is not None:
             filesize += audio_size
-        if filesize is not None and filesize > MAX_SOURCE_VIDEO_BYTES:
+        if _source_video_too_large(filesize):
             continue
         width = _to_int(item.get("width"))
         height = _to_int(item.get("height"))
@@ -769,6 +822,7 @@ def _ydl_base_options(cookie_file: Path | None = None) -> dict[str, object]:
         "extractor_retries": 3,
         "socket_timeout": 30,
         "ffmpeg_location": FFMPEG_EXE,
+        "js_runtimes": {"deno": {}, "node": {}},
         # Не меняем 60 FPS на 30 ради разрешения; затем берём максимум детализации.
         "format_sort": ["fps", "res", "br"],
     }
@@ -883,7 +937,7 @@ def _ydl_download(
                 if not info:
                     raise MediaPreparationError("yt-dlp не вернул метаданные")
                 expected_size = _to_int(info.get("filesize") or info.get("filesize_approx"))
-                if expected_size is not None and expected_size > MAX_SOURCE_VIDEO_BYTES:
+                if _source_video_too_large(expected_size):
                     raise VideoTooLargeError
                 vid = str(info["id"]) if info.get("id") else None
                 width, height = _extract_dimensions(info)
@@ -917,16 +971,26 @@ def _ydl_download_from_info_file(
                 "max_filesize": MAX_SOURCE_VIDEO_BYTES,
             }
             try:
+                info = _load_info_snapshot(info_path.name.removesuffix(".info.json"))
+                expected_size = _to_int(info.get("filesize") or info.get("filesize_approx"))
+                formats = info.get("formats")
+                if isinstance(formats, list):
+                    selected_ids = format_id.split("+")
+                    selected_sizes = [
+                        _to_int(item.get("filesize") or item.get("filesize_approx"))
+                        for item in formats
+                        if isinstance(item, dict) and item.get("format_id") in selected_ids
+                    ]
+                    if selected_sizes:
+                        expected_size = sum(size for size in selected_sizes if size is not None)
+                if _source_video_too_large(expected_size):
+                    raise VideoTooLargeError
                 with _ydl_lock, yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
                     return_code = ydl.download_with_info_file(str(info_path))
                 if return_code:
                     raise InfoSnapshotDownloadError(
                         f"yt-dlp завершился с кодом {return_code}"
                     )
-                info = _load_info_snapshot(info_path.name.removesuffix(".info.json"))
-                expected_size = _to_int(info.get("filesize") or info.get("filesize_approx"))
-                if expected_size is not None and expected_size > MAX_SOURCE_VIDEO_BYTES:
-                    raise VideoTooLargeError
                 inspection = _inspection_from_snapshot(url, info)
                 return (
                     inspection.identity.media_id if inspection.identity else None,
@@ -1262,7 +1326,7 @@ def _download_gallery_stream(
         try:
             response = extractor.request(url, stream=True)  # type: ignore[attr-defined]
             expected_size = _to_int(response.headers.get("content-length"))
-            if expected_size is not None and expected_size > MAX_SOURCE_VIDEO_BYTES:
+            if _source_video_too_large(expected_size):
                 raise VideoTooLargeError
             size = 0
             with output.open("wb") as file:
@@ -1270,7 +1334,7 @@ def _download_gallery_stream(
                     if not chunk:
                         continue
                     size += len(chunk)
-                    if size > MAX_SOURCE_VIDEO_BYTES:
+                    if _source_video_too_large(size):
                         raise VideoTooLargeError
                     file.write(chunk)
             if size:
@@ -1335,7 +1399,7 @@ def _download_tiktok_post(
         audio_path = output.with_name(f"{output.stem}.audio.m4a")
         try:
             expected_size = _to_int(selected.get("filesize"))
-            if expected_size is not None and expected_size > MAX_SOURCE_VIDEO_BYTES:
+            if _source_video_too_large(expected_size):
                 raise VideoTooLargeError
             urls = selected.get("urls")
             if not isinstance(urls, list):
@@ -1457,7 +1521,7 @@ def _fast_remux_h264(path: Path, probe: MediaProbe) -> PreparedVideo:
             raise MediaPreparationError("FFmpeg не сохранил H.264 видеопоток")
         if prepared_probe.audio_codec != "aac":
             raise MediaPreparationError("FFmpeg не подготовил AAC аудиопоток")
-        if output.stat().st_size > MAX_SOURCE_VIDEO_BYTES:
+        if _source_video_too_large(output.stat().st_size):
             raise VideoTooLargeError
         os.replace(output, final_path)
         if path != final_path:
@@ -1562,7 +1626,6 @@ def _gallery_download(
                     path.unlink(missing_ok=True)
             command = [
                 sys.executable, "-m", "gallery_dl", "--config-ignore", "--no-input",
-                "--filesize-max", str(MAX_SOURCE_VIDEO_BYTES),
                 "--no-mtime", "--directory", str(work_dir),
                 "--filename", "{num}_{type}.{extension}",
                 "--option", "extractor.tiktok.videos=true",
@@ -1570,6 +1633,7 @@ def _gallery_download(
                 "--option", "extractor.tiktok.audio=true",
                 "--option", "extractor.instagram.videos=true",
             ]
+            command.extend(("--filesize-max", str(MAX_SOURCE_VIDEO_BYTES)))
             if current_cookie_file is not None:
                 command.extend((
                     "--cookies", str(current_cookie_file),
@@ -1596,7 +1660,7 @@ def _gallery_download(
                 if not probe.has_audio and audio is None and index + 1 < len(cookie_variants):
                     logging.info("gallery-dl: повторяем загрузку видео с cookies")
                     continue
-                if video.stat().st_size > MAX_SOURCE_VIDEO_BYTES:
+                if _source_video_too_large(video.stat().st_size):
                     raise VideoTooLargeError
                 target = output.with_suffix(video.suffix)
                 video.replace(target)
@@ -1622,7 +1686,7 @@ def _gallery_download(
                     logging.info("gallery-dl: повторяем загрузку слайд-шоу с cookies")
                     continue
                 _build_slideshow(images, audio, output)
-                if output.stat().st_size > MAX_SOURCE_VIDEO_BYTES:
+                if _source_video_too_large(output.stat().st_size):
                     raise VideoTooLargeError
                 probe = _probe_media(output)
                 if not probe.has_video or not _is_h264(probe.video_codec):
@@ -1673,6 +1737,206 @@ def _download_media(
         raise
 
 
+def _convert_download(source: Path, output: Path, *, audio_only: bool) -> None:
+    command = [FFMPEG_EXE, "-loglevel", "error", "-y", "-i", str(source)]
+    if audio_only:
+        if not _probe_media(source).has_audio:
+            raise MissingAudioError
+        command.extend(("-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "128k"))
+    else:
+        command.extend((
+            "-map", "0:V:0", "-map", "0:a:0?",
+            "-t", str(VIDEO_NOTE_MAX_SECONDS),
+            "-vf", (
+                "crop='min(iw,ih/sar)':'min(ih,iw*sar)',"
+                f"scale={VIDEO_NOTE_SIZE}:{VIDEO_NOTE_SIZE},setsar=1,fps=30"
+            ),
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-maxrate", "2M", "-bufsize", "4M",
+            "-c:a", "aac", "-b:a", "96k", "-af", "apad", "-shortest",
+            "-movflags", "+faststart",
+        ))
+    command.extend(("-map_metadata", "-1", str(output)))
+    subprocess.run(command, check=True, capture_output=True)
+
+
+def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
+    directory.mkdir()
+
+    def reject_live(info: dict, *, incomplete: bool = False) -> str | None:
+        return "Трансляция ещё идёт" if info.get("is_live") else None
+
+    oversized = False
+    with _ydl_option_variants(url) as variants:
+        for base_options in variants:
+            for path in directory.iterdir():
+                if path.is_file():
+                    path.unlink()
+            options = {
+                **base_options,
+                "outtmpl": str(directory / "%(autonumber)05d.%(ext)s"),
+                "format": "bv*[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1]/bv*+ba/b/bv/ba",
+                "playlist_items": f"1:{MAX_POST_ATTACHMENTS}",
+                "match_filter": reject_live,
+                "max_filesize": MAX_SOURCE_VIDEO_BYTES,
+            }
+            info = None
+            try:
+                with _ydl_lock, yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            except yt_dlp.utils.DownloadError:
+                logging.info("yt-dlp не получил все вложения публикации")
+
+            paths = []
+            skipped = 0
+            for path in sorted(directory.iterdir()):
+                if not path.is_file() or not path.stem.isdigit() or path.suffix.lower() not in POST_EXTENSIONS:
+                    continue
+                size = path.stat().st_size
+                if _source_video_too_large(size):
+                    oversized = True
+                    skipped += 1
+                elif size:
+                    paths.append(path)
+            if paths:
+                description = (info.get("description") or info.get("title")) if isinstance(info, dict) else None
+                return DownloadedPost(
+                    tuple(paths[:MAX_POST_ATTACHMENTS]),
+                    description if isinstance(description, str) else None,
+                    skipped,
+                )
+            if isinstance(info, dict) and _source_video_too_large(_to_int(info.get("filesize") or info.get("filesize_approx"))):
+                oversized = True
+    if oversized:
+        raise VideoTooLargeError
+    return DownloadedPost()
+
+
+def _download_post(url: str, directory: Path) -> DownloadedPost:
+    if is_threads_url(url):
+        return download_threads_post(url, directory)
+
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    video_domains = ("youtube.com", "youtu.be", "vimeo.com", "soundcloud.com", "vk.com", "vkvideo.ru")
+    prefers_video = (
+        any(host == domain or host.endswith("." + domain) for domain in video_domains)
+        or host in {"v.redd.it", "fb.watch"}
+        or parts.path.startswith(("/reel/", "/watch", "/share/r/", "/share/v/", "/i/spaces/"))
+        or "/videos/" in parts.path
+    )
+    if prefers_video:
+        post = _download_post_ytdlp(url, directory / "video")
+        if post.files:
+            return post
+
+    gallery = directory / "gallery"
+    gallery.mkdir()
+    post = download_gallery_post(url, gallery)
+    if not prefers_video and not post.files and (not post.description or post.skipped):
+        fallback = _download_post_ytdlp(url, directory / "video")
+        if fallback.files:
+            return fallback
+    return post
+
+
+def _first_post_audio(files: tuple[Path, ...]) -> Path | None:
+    return next(
+        (
+            path for path in files
+            if path.suffix.lower() in (VIDEO_EXTENSIONS | AUDIO_EXTENSIONS)
+            and _probe_media(path).has_audio
+        ),
+        None,
+    )
+
+
+def _prepare_post_file(path: Path) -> tuple[str, Path]:
+    suffix = path.suffix.lower()
+    size = path.stat().st_size
+    if suffix in PHOTO_EXTENSIONS:
+        # Telegram accepts photos up to 10 MB. Normalize formats it cannot display.
+        probe = _probe_media(path)
+        if not probe.width or not probe.height:
+            raise MediaPreparationError("Не удалось определить размеры изображения")
+        if max(probe.width, probe.height) > 20 * min(probe.width, probe.height):
+            if size <= MAX_POST_FILE_BYTES:
+                return "document", path
+            raise ConvertedMediaTooLargeError
+        if (
+            suffix in {".jpg", ".jpeg", ".png"}
+            and size <= 9_000_000
+            and probe.width + probe.height <= 10_000
+        ):
+            return "photo", path
+        output = path.with_suffix(".telegram.jpg")
+        subprocess.run(
+            [
+                FFMPEG_EXE, "-loglevel", "error", "-y", "-i", str(path),
+                "-frames:v", "1", "-vf", "scale=w='min(iw,2000)':h='min(ih,2000)':"
+                "force_original_aspect_ratio=decrease",
+                str(output),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        return "photo", output
+    if suffix == ".gif" and size <= MAX_POST_FILE_BYTES:
+        return "animation", path
+    if suffix in DOCUMENT_EXTENSIONS and size <= MAX_POST_FILE_BYTES:
+        return "document", path
+    if suffix in AUDIO_EXTENSIONS:
+        if suffix in {".mp3", ".m4a"} and size <= MAX_POST_FILE_BYTES:
+            return "audio", path
+        output = path.with_suffix(".telegram.mp3")
+        _convert_download(path, output, audio_only=True)
+        if output.stat().st_size <= MAX_POST_FILE_BYTES:
+            return "audio", output
+    if suffix in VIDEO_EXTENSIONS:
+        if _source_video_too_large(size):
+            raise VideoTooLargeError
+        probe = _probe_media(path)
+        if not probe.has_video and probe.has_audio:
+            output = path.with_suffix(".telegram.mp3")
+            _convert_download(path, output, audio_only=True)
+            if output.stat().st_size <= MAX_POST_FILE_BYTES:
+                return "audio", output
+        elif probe.has_video:
+            shrink_for_cloud = not LOCAL_BOT_API_URL and size > MAX_POST_FILE_BYTES
+            if _is_fast_h264_direct(path, probe) and not shrink_for_cloud:
+                return "video", path
+            output = path.with_suffix(".telegram.mp4")
+            if shrink_for_cloud and (not probe.duration or probe.duration > 1800):
+                raise ConvertedMediaTooLargeError
+            command = [
+                FFMPEG_EXE, "-loglevel", "error", "-y", "-i", str(path),
+                "-map", "0:V:0", "-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k",
+            ]
+            if (
+                not shrink_for_cloud
+                and _is_h264(probe.video_codec)
+                and probe.pixel_format == "yuv420p"
+                and probe.sample_aspect_ratio in (None, "1:1")
+                and not probe.rotation
+            ):
+                command.extend(("-c:v", "copy"))
+            else:
+                command.extend((
+                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                    "-vf", "scale=w='min(iw,1920)':h='min(ih,1920)':"
+                    "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+                ))
+                if shrink_for_cloud:
+                    bitrate = max(100_000, int(MAX_POST_FILE_BYTES * 7 / probe.duration) - 128_000)
+                    command.extend(("-b:v", str(bitrate), "-maxrate", str(bitrate), "-bufsize", str(2 * bitrate)))
+            command.extend(("-movflags", "+faststart", str(output)))
+            subprocess.run(command, check=True, capture_output=True, timeout=None if LOCAL_BOT_API_URL else 300)
+            if LOCAL_BOT_API_URL or output.stat().st_size <= MAX_POST_FILE_BYTES:
+                return "video", output
+    raise MediaPreparationError("Вложение не удалось подготовить для Telegram")
+
+
 def _segment_time_seconds(size: int, duration: float | None) -> int:
     if duration is None or duration <= 0:
         return 30
@@ -1680,7 +1944,7 @@ def _segment_time_seconds(size: int, duration: float | None) -> int:
 
 
 def _next_segment_time_seconds(part_seconds: int, largest_size: int) -> int:
-    """Shrink the retry proportionally, keeping stream-copy splits near 48 MB."""
+    """Reduce the target duration in proportion to the largest part."""
     if part_seconds <= 1:
         return 1
     if largest_size <= 0:
@@ -1689,12 +1953,19 @@ def _next_segment_time_seconds(part_seconds: int, largest_size: int) -> int:
     return min(part_seconds - 1, max(1, estimate))
 
 
-def _split_video(video_path: Path, duration: float | None) -> VideoSplitOutcome:
+def _split_video(
+    video_path: Path,
+    duration: float | None,
+    *,
+    part_root: Path | None = None,
+) -> VideoSplitOutcome:
     size = video_path.stat().st_size
+    if _source_video_too_large(size):
+        raise VideoTooLargeError
     if size <= MAX_TELEGRAM_PART_BYTES:
         return VideoSplitOutcome([video_path], None, 0)
 
-    part_dir = Path(tempfile.mkdtemp(dir=VIDEO_DIR, prefix=f"{video_path.stem}_parts_"))
+    part_dir = Path(tempfile.mkdtemp(dir=part_root or VIDEO_DIR, prefix=f"{video_path.stem}_parts_"))
     part_seconds = _segment_time_seconds(size, duration)
     suffix = video_path.suffix
     attempt = 0
@@ -1716,19 +1987,37 @@ def _split_video(video_path: Path, duration: float | None) -> VideoSplitOutcome:
                 ))
             command.append(str(output))
             subprocess.run(command, check=True, capture_output=True)
-            parts = sorted(part_dir.glob(f"part_*{suffix}"))
-            if parts and all(part.stat().st_size <= MAX_TELEGRAM_PART_BYTES for part in parts):
-                return VideoSplitOutcome(parts, part_dir, attempt)
+            parts = sorted(part_dir.glob(f"part_*{suffix}"), key=lambda path: int(path.stem.removeprefix("part_")))
             largest_size = max((part.stat().st_size for part in parts), default=0)
+            if parts and largest_size <= MAX_TELEGRAM_PART_BYTES:
+                return VideoSplitOutcome(parts, part_dir, attempt)
+            logging.info(
+                "Разбиение видео: file=%s attempt=%s segment_seconds=%s largest_bytes=%s limit_bytes=%s",
+                video_path.name, attempt, part_seconds, largest_size, MAX_TELEGRAM_PART_BYTES,
+            )
             part_seconds = _next_segment_time_seconds(part_seconds, largest_size)
     except Exception as error:
         shutil.rmtree(part_dir, ignore_errors=True)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            logging.warning("FFmpeg не смог разделить видео: %s", error.stderr.decode("utf-8", "replace")[:2000])
         if isinstance(error, VideoSplitError):
             raise
         raise VideoSplitError(attempts=attempt) from error
 
     shutil.rmtree(part_dir, ignore_errors=True)
     raise VideoSplitError(attempts=attempt)
+
+
+def _prepare_post_attachment(path: Path, work_dir: Path) -> list[tuple[str, Path]]:
+    kind, prepared = _prepare_post_file(path)
+    if LOCAL_BOT_API_URL and kind == "video":
+        size = prepared.stat().st_size
+        if _source_video_too_large(size):
+            raise VideoTooLargeError
+        if size > MAX_TELEGRAM_PART_BYTES:
+            split = _split_video(prepared, _probe_duration(prepared), part_root=work_dir)
+            return [(kind, part) for part in split.parts]
+    return [(kind, prepared)]
 
 
 async def _show_download_error(
@@ -1801,6 +2090,10 @@ def _music_result_markup(token: str, page: int, pages: int) -> InlineKeyboardMar
     return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
 
 
+def _upload_options() -> dict[str, int]:
+    return {"request_timeout": LOCAL_UPLOAD_TIMEOUT_SECONDS} if LOCAL_BOT_API_URL else {}
+
+
 async def _upload_to_storage(
     bot: Bot,
     video_path: Path,
@@ -1816,6 +2109,7 @@ async def _upload_to_storage(
             width=width,
             height=height,
             supports_streaming=True,
+            **_upload_options(),
         )
     except (TelegramBadRequest, TelegramForbiddenError) as error:
         logging.warning("Не удалось отправить в Storage-канал: %s", error)
@@ -1944,6 +2238,7 @@ async def _deliver_video(
                 has_spoiler=has_spoiler,
             ),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+            **({} if file_id else _upload_options()),
         )
         if file_id:
             return file_id
@@ -1976,6 +2271,7 @@ async def _deliver_video(
             allow_sending_without_reply=True,
             has_spoiler=has_spoiler,
             supports_streaming=True,
+            **_upload_options(),
         )
         if msg.video:
             return msg.video.file_id
@@ -2017,6 +2313,25 @@ def _part_caption(
     )
 
 
+def _media_batch_bounds(
+    files: Sequence[Path | str],
+    *,
+    start: int = 0,
+    max_items: int = MAX_MEDIA_GROUP_PARTS,
+) -> Iterator[tuple[int, int]]:
+    batch_bytes = 0
+    for index in range(start, len(files)):
+        file = files[index]
+        size = file.stat().st_size if LOCAL_BOT_API_URL and isinstance(file, Path) else 0
+        if index > start and (index - start >= max_items or batch_bytes + size > MAX_TELEGRAM_PART_BYTES):
+            yield start, index
+            start = index
+            batch_bytes = 0
+        batch_bytes += size
+    if start < len(files):
+        yield start, len(files)
+
+
 async def _deliver_video_parts(
     bot: Bot,
     *,
@@ -2041,16 +2356,10 @@ async def _deliver_video_parts(
     # С плейсхолдером первая часть заменяет его (сохраняя ответ на исходное
     # сообщение в группе), остальные идут альбомами ответом на неё.
     if placeholder_message_id:
-        batch_bounds = [(0, 1)] + [
-            (start, min(start + MAX_MEDIA_GROUP_PARTS, total))
-            for start in range(1, total, MAX_MEDIA_GROUP_PARTS)
-        ]
+        batch_bounds = [(0, 1), *_media_batch_bounds(parts, start=1)]
         tail_reply_to: int | None = placeholder_message_id
     else:
-        batch_bounds = [
-            (start, min(start + MAX_MEDIA_GROUP_PARTS, total))
-            for start in range(0, total, MAX_MEDIA_GROUP_PARTS)
-        ]
+        batch_bounds = list(_media_batch_bounds(parts))
         tail_reply_to = None
 
     file_ids: list[str | None] = []
@@ -2162,8 +2471,11 @@ async def _deliver_video_parts_batch(
                 media=media,
                 reply_to_message_id=reply_to_message_id,
                 allow_sending_without_reply=True,
-                # Альбом до 10 частей по 48 МБ грузится одним запросом — дефолтных 60 с мало.
-                request_timeout=MEDIA_GROUP_TIMEOUT_PER_PART_SECONDS * len(batch),
+                request_timeout=(
+                    LOCAL_UPLOAD_TIMEOUT_SECONDS
+                    if LOCAL_BOT_API_URL and any(isinstance(part, Path) for part in batch)
+                    else MEDIA_GROUP_TIMEOUT_PER_PART_SECONDS * len(batch)
+                ),
             )
             break
         except TelegramRetryAfter as error:
@@ -2623,6 +2935,16 @@ async def _recognize_music_from_source(
     metrics: JobStageMetrics | None = None,
 ) -> str | None:
     """Download only after a button press, then clean the temporary source file."""
+    if uses_post_downloader(tiktok_link):
+        try:
+            with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix=f"{filename}_parts_") as folder:
+                with _job_stage(metrics, "download"):
+                    post = await asyncio.to_thread(_download_post, tiktok_link, Path(folder))
+                    audio = await asyncio.to_thread(_first_post_audio, post.files)
+                return await _recognize_music_tracks(audio, None, metrics) if audio else None
+        except Exception as error:
+            logging.info("Не удалось скачать публикацию для распознавания музыки: %s", error)
+            return None
     outtmpl = str(VIDEO_DIR / f"{filename}.%(ext)s")  # cspell:disable-line
     slideshow_path = VIDEO_DIR / f"{filename}.mp4"
     try:
@@ -3069,6 +3391,10 @@ async def _find_worker_cached_video(
         try:
             if identity is None:
                 return await find_cached_video(session, canonical_url)
+            if LOCAL_BOT_API_URL:
+                return await find_cached_video_by_identity(
+                    session, identity, canonical_url, allow_cloud_multipart=False,
+                )
             return await find_cached_video_by_identity(session, identity, canonical_url)
         except Exception:
             logging.exception("Cache lookup failed: url=%s", canonical_url)
@@ -3189,11 +3515,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
     placeholder_for_cleanup = placeholder_message_id
     part_dir: Path | None = None
     source_url = tiktok_link
-    direct_mode = (
-        inline_message_id.removeprefix("direct:")
-        if inline_message_id and inline_message_id.startswith("direct:")
-        else None
-    )
+    direct_mode = job.direct_mode
     has_spoiler = direct_mode in ("spoiler", "no_description_spoiler")
     without_description = direct_mode in ("no_description", "no_description_spoiler")
     if direct_mode:
@@ -3352,7 +3674,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
             if not matches:
                 raise FileNotFoundError(f"Файл после загрузки не найден: {filename}")
             video_path = matches[0]
-        if video_path.stat().st_size > MAX_SOURCE_VIDEO_BYTES:
+        if _source_video_too_large(video_path.stat().st_size):
             raise VideoTooLargeError
 
         with metrics.stage("prepare"):
@@ -3395,7 +3717,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
                         downloaded_id,
                     )
                     video_path = gallery_result.path
-                    if video_path.stat().st_size > MAX_SOURCE_VIDEO_BYTES:
+                    if _source_video_too_large(video_path.stat().st_size):
                         raise VideoTooLargeError from error
                     if gallery_result.generated_slideshow:
                         prepared_video = PreparedVideo(
@@ -3673,7 +3995,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
         await _discard_job(job.id)
 
     except VideoTooLargeError:
-        logging.info("Видео больше 1 GB: chat=%s url=%s", chat_id, tiktok_link)
+        logging.info("Исходное видео превышает лимит %s байт: chat=%s url=%s", MAX_SOURCE_VIDEO_BYTES, chat_id, tiktok_link)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
             await _show_download_error(
@@ -3681,13 +4003,13 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
                 chat_id,
                 inline_message_id,
                 placeholder_message_id,
-                "❌ Видео больше 1 ГБ. Попробуйте другое видео или повторите позже.",
+                _source_size_limit_message(),
                 source_url,
             )
         await _discard_job(job.id)
 
     except VideoSplitError:
-        logging.warning("Не удалось разделить видео: chat=%s url=%s", chat_id, tiktok_link)
+        logging.warning("Не удалось разделить видео: chat=%s url=%s", chat_id, tiktok_link, exc_info=True)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
             await _show_download_error(
@@ -3701,7 +4023,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
             )
         await _discard_job(job.id)
 
-    except (TelegramBadRequest, TelegramForbiddenError) as error:
+    except (TelegramBadRequest, TelegramEntityTooLarge, TelegramForbiddenError) as error:
         logging.warning("Telegram delivery error for chat %s: %s", chat_id, error)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
@@ -3743,6 +4065,309 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
         )
 
 
+async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
+    if not job.chat_id or not job.filename or not job.tiktok_link:
+        await _discard_job(job.id)
+        return
+
+    mode = job.direct_mode
+    audio_only = mode == AUDIO_ONLY_MODE
+    metrics = JobStageMetrics(job_id=job.id)
+    queue_wait_ms = _queue_wait_ms(job.enqueued_at)
+    placeholder_id = (
+        -job.reply_to_message_id
+        if job.reply_to_message_id is not None and job.reply_to_message_id < 0
+        else None
+    )
+    source_base = VIDEO_DIR / job.filename
+    output = source_base.with_suffix(".audio.mp3" if audio_only else ".note.mp4")
+    source_format = "bestaudio/best/bestvideo" if audio_only else f"{DEFAULT_FORMAT}/bestvideo"
+    error_text = (
+        "❌ Не удалось подготовить аудиодорожку."
+        if audio_only else "❌ Не удалось подготовить кружок."
+    )
+    try:
+        try:
+            loop = asyncio.get_running_loop()
+            if uses_post_downloader(job.tiktok_link):
+                with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix=f"{job.filename}_parts_") as folder:
+                    work = Path(folder)
+                    with metrics.stage("download"):
+                        post = await asyncio.to_thread(_download_post, job.tiktok_link, work)
+                        if audio_only:
+                            source = await asyncio.to_thread(_first_post_audio, post.files)
+                            if source is None:
+                                raise MissingAudioError
+                        else:
+                            source = next(
+                                (path for path in post.files if path.suffix.lower() in (VIDEO_EXTENSIONS | {".gif"})),
+                                None,
+                            )
+                            if source is None:
+                                raise MediaPreparationError("Публикация не содержит видео")
+                    with metrics.stage("prepare"):
+                        metrics.preparation_mode = mode
+                        await asyncio.to_thread(_convert_download, source, output, audio_only=audio_only)
+            else:
+                with metrics.stage("download"):
+                    await asyncio.to_thread(
+                        _download_media,
+                        job.tiktok_link,
+                        str(source_base.with_suffix(".%(ext)s")),
+                        source_base.with_suffix(".mp4"),
+                        source_format,
+                        metrics,
+                    )
+                    source = next(
+                        (
+                            path for path in VIDEO_DIR.glob(f"{job.filename}.*")
+                            if path.stem == job.filename
+                            and path.suffix.lower() in (_VIDEO_EXTENSIONS | _AUDIO_EXTENSIONS)
+                        ),
+                        None,
+                    )
+                    if source is None:
+                        raise MediaPreparationError("Файл после загрузки не найден")
+                    if _source_video_too_large(source.stat().st_size):
+                        raise VideoTooLargeError
+                with metrics.stage("prepare"):
+                    metrics.preparation_mode = mode
+                    await asyncio.to_thread(_convert_download, source, output, audio_only=audio_only)
+
+            if output.stat().st_size > MAX_TELEGRAM_PART_BYTES:
+                raise ConvertedMediaTooLargeError
+
+            with metrics.stage("delivery"):
+                if placeholder_id:
+                    ready_at = _placeholder_ready_at.get((job.chat_id, placeholder_id), 0)
+                    await asyncio.sleep(max(0, ready_at - loop.time()))
+                if audio_only:
+                    await bot.send_audio(
+                        chat_id=job.chat_id,
+                        audio=FSInputFile(output, filename="audio.mp3"),
+                        caption=source_link(job.tiktok_link),
+                        parse_mode=ParseMode.HTML,
+                        **_upload_options(),
+                    )
+                else:
+                    await bot.send_video_note(
+                        chat_id=job.chat_id,
+                        video_note=FSInputFile(output),
+                        length=VIDEO_NOTE_SIZE,
+                    )
+        except MissingAudioError:
+            error_text = (
+                "❌ В источнике нет доступной аудиодорожки."
+                if audio_only else error_text
+            )
+        except VideoTooLargeError:
+            error_text = _source_size_limit_message()
+        except ConvertedMediaTooLargeError:
+            error_text = "❌ Файл слишком большой для отправки в Telegram."
+        except Exception:
+            logging.exception("Ошибка загрузки в формате %s: job=%s", mode, job.id)
+        else:
+            await _discard_job(job.id)
+            if placeholder_id:
+                try:
+                    await bot.delete_message(chat_id=job.chat_id, message_id=placeholder_id)
+                except Exception:
+                    logging.warning("Не удалось удалить сообщение о загрузке", exc_info=True)
+            return
+
+        with metrics.stage("delivery"):
+            await _show_download_error(
+                bot, job.chat_id, None, placeholder_id, error_text, job.tiktok_link,
+            )
+        await _discard_job(job.id)
+    finally:
+        if placeholder_id:
+            release_placeholder(job.chat_id, placeholder_id)
+        try:
+            _remove_download_files(job.filename)
+        except OSError:
+            logging.warning("Не удалось удалить файлы загрузки: job=%s", job.id, exc_info=True)
+        metrics.log_summary(
+            cache_status="not_applicable",
+            ffmpeg_bypassed=False if metrics.preparation_mode in CONVERTED_DOWNLOAD_MODES else None,
+            queue_wait_ms=queue_wait_ms,
+        )
+
+
+_POST_MEDIA_TYPES = {
+    "photo": InputMediaPhoto,
+    "video": InputMediaVideo,
+    "animation": InputMediaAnimation,
+    "audio": InputMediaAudio,
+    "document": InputMediaDocument,
+}
+
+
+def _post_media_options(kind: str, caption: str | None, has_spoiler: bool) -> dict:
+    options = {"caption": caption, "parse_mode": ParseMode.HTML}
+    if kind in {"photo", "video", "animation"}:
+        options["has_spoiler"] = has_spoiler
+    if kind == "video":
+        options["supports_streaming"] = True
+    return options
+
+
+async def _send_post_file(bot: Bot, chat_id: str, kind: str, path: Path, **options):
+    send = getattr(bot, f"send_{kind}")
+    return await send(chat_id=chat_id, **{kind: FSInputFile(path)}, **options, **_upload_options())
+
+
+async def _deliver_post_files(
+    bot: Bot,
+    chat_id: str,
+    files: list[tuple[str, Path]],
+    caption: str | None,
+    has_spoiler: bool,
+) -> None:
+    for can_mix, run in groupby(files, key=lambda file: file[0] in {"photo", "video"}):
+        attachments = list(run)
+        paths = [path for _, path in attachments]
+        for start, end in _media_batch_bounds(paths, max_items=MAX_MEDIA_GROUP_PARTS if can_mix else 1):
+            batch = attachments[start:end]
+            if len(batch) == 1:
+                kind, path = batch[0]
+                await _send_post_file(bot, chat_id, kind, path, **_post_media_options(kind, caption, has_spoiler))
+            else:
+                media = []
+                for index, (kind, path) in enumerate(batch):
+                    options = _post_media_options(kind, caption if index == 0 else None, has_spoiler)
+                    media.append(_POST_MEDIA_TYPES[kind](media=FSInputFile(path), **options))
+                await bot.send_media_group(chat_id=chat_id, media=media, **_upload_options())
+            caption = None
+
+
+async def _deliver_inline_post(
+    bot: Bot,
+    inline_id: str,
+    files: list[tuple[str, Path]],
+    caption: str | None,
+    has_spoiler: bool,
+    source_url: str,
+) -> None:
+    markup = None
+    if len(files) > 1:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Все вложения в публикации", url=source_url),
+        ]])
+    if not files or not STORAGE_CHAT_ID:
+        if files:
+            caption = f"Вложения доступны в публикации.\n\n{source_link(source_url)}"
+        await bot.edit_message_text(
+            inline_message_id=inline_id,
+            text=caption or source_link(source_url),
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
+        return
+
+    kind, path = files[0]
+    stored = await _send_post_file(bot, STORAGE_CHAT_ID, kind, path)
+    try:
+        media = getattr(stored, kind)
+        file_id = media[-1].file_id if kind == "photo" else media.file_id
+        await bot.edit_message_media(
+            inline_message_id=inline_id,
+            media=_POST_MEDIA_TYPES[kind](
+                media=file_id, **_post_media_options(kind, caption, has_spoiler),
+            ),
+            reply_markup=markup,
+        )
+    finally:
+        await _cleanup_storage_messages(bot, [stored.message_id])
+
+
+async def _process_post_job(bot: Bot, job: QueueJob) -> None:
+    chat_id = job.chat_id
+    source_url = job.tiktok_link
+    placeholder_id = (
+        -job.reply_to_message_id if job.reply_to_message_id is not None and job.reply_to_message_id < 0 else None
+    )
+    inline_id = None if job.direct_mode else job.inline_message_id
+    mode = job.direct_mode or ""
+    has_spoiler = mode.endswith("spoiler")
+    without_description = mode in {"no_description", "no_description_spoiler"}
+    if inline_id:
+        has_spoiler = inline_id.startswith("spoiler:")
+        inline_id = inline_id.removeprefix("spoiler:")
+        without_description = inline_id.startswith("no_description:")
+        inline_id = inline_id.removeprefix("no_description:")
+
+    try:
+        with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix=f"{job.filename}_parts_") as directory:
+            work_dir = Path(directory)
+            post = await asyncio.to_thread(_download_post, source_url, work_dir)
+            files = []
+            skipped = post.skipped
+            oversized = False
+            for path in post.files:
+                try:
+                    files.extend(await asyncio.to_thread(_prepare_post_attachment, path, work_dir))
+                except VideoTooLargeError:
+                    skipped += 1
+                    oversized = True
+                except (MediaPreparationError, ConvertedMediaTooLargeError, MissingAudioError,
+                        VideoSplitError, subprocess.SubprocessError, OSError):
+                    skipped += 1
+                    logging.warning("Не удалось подготовить вложение: job=%s", job.id, exc_info=True)
+            if not files and (not post.description or skipped):
+                if oversized:
+                    raise VideoTooLargeError
+                raise PostUnavailableError("В публикации нет доступных вложений")
+
+            caption = None if without_description else build_caption(
+                post.description, source_url, with_source=True, has_spoiler=has_spoiler,
+            )
+            if not files:
+                text = html.quote(_truncate_telegram_text(post.description, 3800))
+                if has_spoiler:
+                    text = f"<tg-spoiler>{text}</tg-spoiler>"
+                caption = f"{text}\n\n{source_link(source_url)}"
+            loop = asyncio.get_running_loop()
+            if inline_id:
+                ready_at = _inline_placeholder_ready_at.get(inline_id, 0)
+                await asyncio.sleep(max(0, ready_at - loop.time()))
+                await _deliver_inline_post(bot, inline_id, files, caption, has_spoiler, source_url)
+            else:
+                if placeholder_id:
+                    ready_at = _placeholder_ready_at.get((chat_id, placeholder_id), 0)
+                    await asyncio.sleep(max(0, ready_at - loop.time()))
+                if files:
+                    await _deliver_post_files(bot, chat_id, files, caption, has_spoiler)
+                    if skipped:
+                        await bot.send_message(chat_id=chat_id, text="Некоторые вложения загрузить не удалось.")
+                else:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=caption,
+                        parse_mode=ParseMode.HTML,
+                    )
+                if placeholder_id:
+                    try:
+                        await bot.delete_message(chat_id=chat_id, message_id=placeholder_id)
+                    except Exception:
+                        logging.warning("Не удалось удалить сообщение о загрузке", exc_info=True)
+    except VideoTooLargeError:
+        await _show_download_error(bot, chat_id, inline_id, placeholder_id, _source_size_limit_message(), source_url)
+    except Exception:
+        logging.info("Не удалось скачать публикацию: job=%s", job.id, exc_info=True)
+        await _show_download_error(
+            bot, chat_id, inline_id, placeholder_id,
+            "❌ Не удалось загрузить материалы публикации. Проверьте, что ссылка открывается.",
+            source_url,
+        )
+    finally:
+        if inline_id:
+            release_inline_placeholder(inline_id)
+        if placeholder_id:
+            release_placeholder(chat_id, placeholder_id)
+    await _discard_job(job.id)
+
+
 async def process_queue(bot: Bot) -> None:
     """Фоновый цикл обработки очереди загрузок."""
     while True:
@@ -3755,6 +4380,10 @@ async def process_queue(bot: Bot) -> None:
                     job,
                     job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
                 )
+            elif job.direct_mode in CONVERTED_DOWNLOAD_MODES:
+                await _process_converted_download(bot, job)
+            elif job.tiktok_link and uses_post_downloader(job.tiktok_link):
+                await _process_post_job(bot, job)
             else:
                 await _process_video_job(bot, job)
         except asyncio.CancelledError:

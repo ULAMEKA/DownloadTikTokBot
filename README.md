@@ -106,17 +106,42 @@ Linux/macOS:
 
 Бот работает через long polling. Остановить его можно сочетанием `Ctrl+C`.
 
+### Локальный Telegram Bot API
+
+Запустите [Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api#usage)
+с флагом `--local` и укажите его базовый адрес в `.env`.
+
+```dotenv
+TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
+```
+
+Для перевода действующего бота сначала остановите его и выполните
+[`logOut`](https://core.telegram.org/bots/api#logout) на облачном Bot API, затем
+запустите бота с новым адресом. Если сервер запущен в отдельном контейнере,
+укажите адрес, доступный из контейнера бота.
+
+В локальном режиме бот принимает исходные видео до **5 ГБ**. Файлы до
+**2 000 МБ** отправляются целиком, а более крупные видео делятся на части до
+**2 000 МБ** каждая. Для большого ролика требуется место на диске для исходника
+и временных частей. Без `TELEGRAM_BOT_API_URL` бот использует облачный API
+с лимитом **1 ГБ** на исходник и порогом разбиения **48 МБ**.
+
 ### Использование
 
-- **Личный чат:** отправьте поддерживаемую ссылку и выберите обычную загрузку,
-  загрузку без описания или отправку под спойлером.
-- **Группа:** отправьте ссылку. Бот создаст сообщение-заглушку и заменит его
-  готовым видео.
+- **Личный чат:** отправьте ссылку и выберите формат. Для роликов доступны
+  видеокружок и отдельная аудиодорожка.
+- **Группа:** отправьте ссылку. Бот загрузит доступные материалы публикации.
+  Фото и видео из одной публикации отправляются альбомом.
 - **Inline-режим:** в любом чате введите `@dwlttbot <ссылка>` и выберите обычную
   отправку или отправку под спойлером.
 
-Поддерживаются ссылки `tiktok.com`, `vm.tiktok.com`, `vt.tiktok.com` и
-`instagram.com/reel`/`instagram.com/reels`.
+Поддерживаются отдельные публикации TikTok, Instagram, X (Twitter), Threads,
+YouTube, Facebook, Reddit, VK Видео, Pinterest, Bluesky, Vimeo и треки
+SoundCloud. В зависимости от публикации бот извлекает ролики, фото, GIF,
+аудио, доступные файлы и текст постов X и Threads.
+
+Для YouTube установите зависимости из `requirements.txt` и добавьте
+Deno или совместимую версию Node.js в `PATH`.
 
 ### Текущие ограничения
 
@@ -124,8 +149,11 @@ Linux/macOS:
   синхронизировано между несколькими процессами.
 - Одна тяжёлая задача выполняется за раз; параллельные загрузки или распознавания
   музыки не запускаются.
-- Для обычного видео нужен совместимый H.264/AAC источник; если его нет, бот
-  завершает загрузку понятной ошибкой вместо долгого перекодирования.
+- Для обычных TikTok-роликов и Reels нужен совместимый H.264/AAC источник.
+- Из публикации извлекается до 20 вложений. В inline-режиме бот показывает
+  первое доступное вложение и добавляет ссылку на публикацию для альбомов.
+- Доступ к публикации зависит от площадки. Некоторые ссылки требуют
+  настроенных cookie или открытого доступа.
 - Кнопки выбора в личном чате действуют 10 минут и сбрасываются при перезапуске.
 - Из одного сообщения обрабатывается только первая поддерживаемая ссылка.
 
@@ -142,8 +170,8 @@ Linux/macOS:
    копированием видеопотока и, при необходимости, перекодированием только
    аудио в AAC. Если такого источника нет, бот сообщает об этом без долгого
    перекодирования. Затем видео загружается через `yt-dlp`; при ошибке
-   используется `gallery-dl`, а фотопост TikTok преобразуется в MP4-слайдшоу
-   с исходным аудиотреком, если он доступен.
+   используется `gallery-dl`. Для фотопостов и других публикаций бот
+   извлекает отдельные вложения и подготавливает их для отправки в Telegram.
 5. После доставки бот сохраняет доступный `file_id`, удаляет временный файл и
    запись очереди.
 
@@ -268,17 +296,42 @@ Linux/macOS:
 
 The bot uses long polling. Stop it with `Ctrl+C`.
 
+### Local Telegram Bot API
+
+Start [Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api#usage)
+with `--local` and set its base URL in `.env`.
+
+```dotenv
+TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
+```
+
+When migrating an existing bot, stop it and call
+[`logOut`](https://core.telegram.org/bots/api#logout) on the cloud Bot API before
+starting it with the local endpoint. For separate containers, use an address
+the bot container can reach.
+
+Local mode accepts source videos up to **5 GB**. Files up to **2,000 MB** are
+sent as single uploads, and larger videos are split into parts of up to
+**2,000 MB** each. Allow disk space for both the source and temporary parts.
+With `TELEGRAM_BOT_API_URL` unset, the bot uses the cloud API with a **1 GB**
+source limit and a **48 MB** split threshold.
+
 ### Usage
 
-- **Private chat:** send a supported link and choose normal delivery, delivery
-  without a description, or spoiler delivery.
-- **Group:** send a link. The bot creates a placeholder message and replaces it
-  with the downloaded video.
+- **Private chat:** send a link and choose a delivery format. Videos can also
+  be sent as Telegram video notes or separate audio tracks.
+- **Group:** send a link to download the post's available attachments. Photos
+  and videos from the same post are sent as an album.
 - **Inline mode:** type `@dwlttbot <link>` in any chat and choose normal, no
   description, spoiler, or no-description spoiler delivery.
 
-Supported links include `tiktok.com`, `vm.tiktok.com`, `vt.tiktok.com`, and
-`instagram.com/reel`/`instagram.com/reels`.
+Supported sources include TikTok, Instagram, X (Twitter), Threads, YouTube,
+Facebook, Reddit, VK Video, Pinterest, Bluesky, Vimeo, and SoundCloud tracks.
+Depending on the post, the bot can extract videos, photos, GIFs, audio,
+available files, and the text of X and Threads posts.
+
+For YouTube, install the packages in `requirements.txt` and add Deno or a
+supported version of Node.js to `PATH`.
 
 ### Current limitations
 
@@ -286,8 +339,11 @@ Supported links include `tiktok.com`, `vm.tiktok.com`, `vt.tiktok.com`, and
   multiple processes.
 - One heavy job runs at a time; parallel downloads or music recognition jobs are
   not started.
-- Regular videos require a compatible H.264/AAC source; if none is available,
-  the bot ends the download with a clear error instead of lengthy transcoding.
+- Regular TikTok videos and Reels require a compatible H.264/AAC source.
+- The bot extracts up to 20 attachments per post. Inline mode displays the
+  first available attachment and links to the original post for albums.
+- Post availability depends on the platform. Some links require configured
+  cookies or public access.
 - Private-chat option buttons expire after 10 minutes and are lost on restart.
 - Only the first supported link in each message is processed.
 
@@ -304,9 +360,9 @@ Supported links include `tiktok.com`, `vm.tiktok.com`, `vt.tiktok.com`, and
    compatible MP4 is sent directly; otherwise a fast remux copies the video
    stream and, when needed, transcodes only the audio to AAC. If no such source
    exists, the bot reports this without lengthy transcoding. The video is then
-   downloaded with `yt-dlp`; `gallery-dl` is used as a fallback, and TikTok photo
-   posts are converted into an MP4 slideshow with the original audio track when
-   available.
+   downloaded with `yt-dlp`; `gallery-dl` is used as a fallback. For photo posts
+   and other publications, the bot extracts individual attachments and
+   prepares them for Telegram.
 5. After delivery, the bot stores an available `file_id`, deletes the temporary
    file, and removes the queue entry.
 

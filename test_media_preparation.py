@@ -1,9 +1,11 @@
+import asyncio
 import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import services.queue as queue
 
@@ -24,6 +26,7 @@ def _make_video(
     video_codec: str,
     audio_codec: str | None,
     fps: int = 30,
+    duration: float = 0.2,
 ) -> None:
     command = [
         FFMPEG_EXE,
@@ -37,7 +40,7 @@ def _make_video(
             "-f", "lavfi",
             "-i", "sine=frequency=440:sample_rate=44100",
         ))
-    command.extend(("-t", "0.2", "-c:v", video_codec))
+    command.extend(("-t", str(duration), "-c:v", video_codec))
     if video_codec == "libx265":
         command.extend((
             "-preset", "ultrafast",
@@ -145,6 +148,66 @@ class MediaPreparationTests(unittest.TestCase):
 
             with self.assertRaises(MissingAudioError):
                 _prepare_telegram_video(source)
+
+
+@unittest.skipUnless(Path(FFMPEG_EXE).is_file(), "FFmpeg is required")
+class ConvertedDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_queue_delivers_each_converted_format_and_cleans_up(self):
+        source_url = "https://www.tiktok.com/@a/video/123"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            work = root / "downloads"
+            work.mkdir()
+            await asyncio.to_thread(
+                _make_video, source, video_codec="libx264", audio_codec="aac", fps=6, duration=61,
+            )
+
+            def download(_url, _template, target, _format_id, _metrics):
+                target.write_bytes(source.read_bytes())
+
+            for mode in queue.CONVERTED_DOWNLOAD_MODES:
+                with self.subTest(mode=mode):
+                    uploads = []
+
+                    async def probe_upload(**kwargs):
+                        upload = kwargs.get("video_note") or kwargs["audio"]
+                        uploads.append(await asyncio.to_thread(queue._probe_media, Path(upload.path)))
+
+                    bot = SimpleNamespace(
+                        send_video_note=AsyncMock(side_effect=probe_upload),
+                        send_audio=AsyncMock(side_effect=probe_upload),
+                        delete_message=AsyncMock(),
+                    )
+                    job = queue.QueueJob(
+                        1, "42", "42", "download", source_url, None, -55, f"direct:{mode}", None,
+                    )
+                    get_job = AsyncMock(side_effect=[job, asyncio.CancelledError()])
+                    with (
+                        patch.object(queue, "VIDEO_DIR", work),
+                        patch.object(queue, "_download_media", side_effect=download),
+                        patch.object(queue, "_wait_for_next_job", get_job),
+                        patch.object(queue, "_discard_job", AsyncMock()) as discard,
+                    ):
+                        with self.assertRaises(asyncio.CancelledError):
+                            await queue.process_queue(bot)
+
+                    discard.assert_awaited_once_with(job.id)
+                    bot.delete_message.assert_awaited_once_with(chat_id="42", message_id=55)
+                    self.assertEqual(list(work.iterdir()), [])
+                    probe, = uploads
+                    if mode == queue.VIDEO_NOTE_MODE:
+                        bot.send_audio.assert_not_awaited()
+                        bot.send_video_note.assert_awaited_once()
+                        self.assertEqual((probe.width, probe.height), (384, 384))
+                        self.assertEqual((probe.video_codec, probe.audio_codec), ("h264", "aac"))
+                        self.assertAlmostEqual(probe.duration, 60, places=1)
+                    else:
+                        bot.send_video_note.assert_not_awaited()
+                        bot.send_audio.assert_awaited_once()
+                        self.assertFalse(probe.has_video)
+                        self.assertEqual(probe.audio_codec, "mp3")
+                        self.assertAlmostEqual(probe.duration, 61, places=1)
 
 
 class FastH264DirectPredicateTests(unittest.TestCase):

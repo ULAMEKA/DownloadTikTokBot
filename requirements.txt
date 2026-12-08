@@ -32,3 +32,4 @@ typing_extensions==4.15.0
 urllib3==2.5.0
 yarl==1.22.0
 yt-dlp==2026.8.19
+yt-dlp-ejs==0.8.0

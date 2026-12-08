@@ -9,9 +9,11 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models import VideoCache
+from utils.telegram_api import LOCAL_BOT_API_URL
 
 
 MEDIA_CACHE_PROFILE = "h264-aac-v2"
+LOCAL_MEDIA_CACHE_PROFILE = "h264-aac-v2-local-5gb"
 _TIKTOK_PATH_RE = re.compile(r"^/@[^/]+/(?:video|photo)/(\d+)/?$")
 _INSTAGRAM_PATH_RE = re.compile(r"^/reels?/([A-Za-z0-9_-]+)/?$")
 
@@ -170,7 +172,8 @@ def media_identity_from_source(
 
 
 def media_cache_key(identity: MediaIdentity) -> str:
-    return f"{MEDIA_CACHE_PROFILE}:{identity.provider.value}:{identity.media_id}"
+    profile = LOCAL_MEDIA_CACHE_PROFILE if LOCAL_BOT_API_URL else MEDIA_CACHE_PROFILE
+    return f"{profile}:{identity.provider.value}:{identity.media_id}"
 
 
 def _legacy_tiktok_cache_key(identity: MediaIdentity) -> str | None:
@@ -182,11 +185,11 @@ def _legacy_tiktok_cache_key(identity: MediaIdentity) -> str | None:
 def media_identity_from_cache_key(cache_key: str) -> MediaIdentity | None:
     """Восстанавливает identity из ключа кеша (включая legacy TikTok-ключи)."""
     profile, separator, rest = cache_key.partition(":")
-    if profile != MEDIA_CACHE_PROFILE or not separator:
+    if profile not in {MEDIA_CACHE_PROFILE, LOCAL_MEDIA_CACHE_PROFILE} or not separator:
         return None
     provider_name, separator, media_id = rest.partition(":")
     try:
-        if not separator:
+        if not separator and profile == MEDIA_CACHE_PROFILE:
             return MediaIdentity(MediaProvider.TIKTOK, provider_name)
         return MediaIdentity(MediaProvider(provider_name), media_id)
     except ValueError:
@@ -209,15 +212,22 @@ async def find_cached_video(
     identity = cache_media_identity(canonical_url)
     if identity is None:
         return None
-    return await find_cached_video_by_identity(session, identity, canonical_url)
+    return await find_cached_video_by_identity(
+        session, identity, canonical_url, allow_cloud_multipart=False,
+    )
 
 
 async def find_cached_video_by_identity(
     session: AsyncSession,
     identity: MediaIdentity,
     fallback_url: str,
+    *,
+    allow_cloud_multipart: bool = True,
 ) -> CachedVideo | None:
-    cache_keys = [media_cache_key(identity)]
+    preferred_key = media_cache_key(identity)
+    cache_keys = [preferred_key]
+    if LOCAL_BOT_API_URL:
+        cache_keys.append(f"{MEDIA_CACHE_PROFILE}:{identity.provider.value}:{identity.media_id}")
     legacy_key = _legacy_tiktok_cache_key(identity)
     if legacy_key is not None:
         cache_keys.append(legacy_key)
@@ -230,6 +240,8 @@ async def find_cached_video_by_identity(
             continue
         file_ids, storage_message_ids = _cached_parts(cached.file_id, cached.file_ids)
         if not file_ids:
+            continue
+        if LOCAL_BOT_API_URL and not allow_cloud_multipart and cache_key != preferred_key and len(file_ids) > 1:
             continue
         return CachedVideo(
             cache_key=cache_key,

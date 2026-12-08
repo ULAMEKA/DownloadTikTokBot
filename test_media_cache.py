@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from aiogram.exceptions import TelegramBadRequest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -172,6 +172,39 @@ class ProviderAwareCacheLookupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(cached)
         self.assertEqual(cached.file_ids, ("part-1", "part-2", "part-3"))
         self.assertEqual(cached.storage_message_ids, (11, 12, 13))
+
+    async def test_local_downloads_replace_cloud_parts_while_existing_share_links_still_work(self):
+        url = "https://www.tiktok.com/@a/video/123"
+        identity = media_cache.cache_media_identity(url)
+        async with self.session_factory() as session:
+            await media_cache.upsert_cached_video(session, media_cache.VideoCacheUpdate(
+                cache_key="h264-aac-v2:tiktok:123", file_id="cloud-part-1",
+                storage_message_id=None, description=None, source_url=url, likes=None,
+                file_ids=("cloud-part-1", "cloud-part-2"),
+            ))
+            await session.commit()
+
+        with patch.object(media_cache, "LOCAL_BOT_API_URL", "http://127.0.0.1:8081"):
+            async with self.session_factory() as session:
+                self.assertIsNone(await media_cache.find_cached_video(session, url))
+                shared = await media_cache.find_cached_video_by_identity(session, identity, url)
+                self.assertEqual(shared.file_ids, ("cloud-part-1", "cloud-part-2"))
+                await media_cache.upsert_cached_video(session, media_cache.VideoCacheUpdate(
+                    cache_key=media_cache.media_cache_key(identity), file_id="local-whole-video",
+                    storage_message_id=None, description=None, source_url=url, likes=None,
+                ))
+                await session.commit()
+                local = await media_cache.find_cached_video(session, url)
+                self.assertEqual(local.file_id, "local-whole-video")
+
+    async def test_previous_unlimited_local_cache_is_not_delivered(self):
+        url = "https://www.tiktok.com/@a/video/123"
+        identity = media_cache.cache_media_identity(url)
+        await self._insert_cache("h264-aac-v2-local:tiktok:123", "unchecked-video")
+        with patch.object(media_cache, "LOCAL_BOT_API_URL", "http://127.0.0.1:8081"):
+            async with self.session_factory() as session:
+                self.assertIsNone(await media_cache.find_cached_video(session, url))
+                self.assertIsNone(await media_cache.find_cached_video_by_identity(session, identity, url))
 
     async def test_corrupt_multipart_payload_is_a_cache_miss_not_first_part_fallback(self):
         identity = media_cache.MediaIdentity(media_cache.MediaProvider.INSTAGRAM, "AbC_123")

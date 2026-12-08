@@ -14,8 +14,9 @@ from routers.command_router import commands_router
 from routers.inline_router import inline_router
 from services.queue import process_queue
 from utils.logging_config import configure_logging
+from utils.telegram_api import create_bot_api_session
 
-bot = Bot(token=os.getenv('TOKEN'))  # type: ignore[arg-type]
+bot = Bot(token=os.getenv('TOKEN'), session=create_bot_api_session())  # type: ignore[arg-type]
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
 

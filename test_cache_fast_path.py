@@ -336,6 +336,42 @@ class HandlerCacheFastPathTests(unittest.IsolatedAsyncioTestCase):
         inspection.assert_called_once_with("https://www.tiktok.com/@a/video/123")
         start.assert_awaited_once()
 
+    async def test_private_conversion_buttons_queue_the_selected_mode(self):
+        source_url = "https://www.tiktok.com/@a/video/123"
+        for mode in queue.CONVERTED_DOWNLOAD_MODES:
+            with self.subTest(mode=mode):
+                message = SimpleNamespace(
+                    text=source_url,
+                    chat=SimpleNamespace(id=42),
+                    answer=AsyncMock(),
+                )
+                await link_handler.handle_video_link_private(message)
+                markup = message.answer.await_args.kwargs["reply_markup"]
+                callback_data = next(
+                    button.callback_data
+                    for row in markup.inline_keyboard
+                    for button in row
+                    if button.callback_data.startswith(f"download:{mode}:")
+                )
+                token = callback_data.rsplit(":", 1)[-1]
+                callback = self._callback(mode, token)
+                callback.message = None
+
+                with (
+                    patch.object(link_handler, "try_deliver_cached_video", AsyncMock()) as cache,
+                    patch.object(link_handler, "inspect_media") as inspect,
+                    patch.object(link_handler, "enqueue_download", AsyncMock(return_value=True)) as enqueue,
+                    patch.object(link_handler, "video_queue_position", AsyncMock(return_value=1)),
+                ):
+                    await link_handler.handle_download_option(callback, SimpleNamespace(), SimpleNamespace())
+
+                queued = enqueue.await_args.args[1]
+                self.assertEqual(queued.inline_message_id, f"direct:{mode}")
+                self.assertEqual(queued.tiktok_link, source_url)
+                cache.assert_not_awaited()
+                inspect.assert_not_called()
+                self.assertNotIn(token, link_handler._pending)
+
     async def test_private_download_starts_after_one_snapshot_without_quality_menu(self):
         token = "private-no-quality"
         callback = self._callback("normal", token)

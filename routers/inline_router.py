@@ -34,12 +34,13 @@ from utils.links import (
     find_video_url,
     is_downloadable_video_url,
     is_partial_video_url,
+    uses_post_downloader,
 )
 
 inline_router = Router()
 
-INLINE_EMPTY_QUERY_HINT = "Введите ссылку на видео, чтобы отправить видео в чат"
-INLINE_UNSUPPORTED_HINT = "Не удаётся загрузить видео."
+INLINE_EMPTY_QUERY_HINT = "Вставьте ссылку на публикацию или ролик"
+INLINE_UNSUPPORTED_HINT = "Эту ссылку не удаётся загрузить."
 
 
 async def _canonical_url(text: str) -> str | None:
@@ -142,10 +143,10 @@ async def handle_inline_query(query: InlineQuery):
     markup = _placeholder_markup()
     await query.answer(
         results=[
-            _inline_result("download", "📤 Отправить", "Отправить видео с описанием", caption, markup),
-            _inline_result("download_spoiler", "🙈 Отправить под спойлером", "Скрыть видео и описание до нажатия", caption, markup),
-            _inline_result("download_no_description", "🧹 Без описания", "Отправить видео без описания", caption, markup),
-            _inline_result("download_no_description_spoiler", "🙈 Без описания, под спойлером", "Скрыть видео до нажатия", caption, markup),
+            _inline_result("download", "📤 Отправить", "Отправить материал с описанием", caption, markup),
+            _inline_result("download_spoiler", "🙈 Отправить под спойлером", "Скрыть фото или видео до нажатия", caption, markup),
+            _inline_result("download_no_description", "🧹 Без описания", "Отправить материал без описания", caption, markup),
+            _inline_result("download_no_description_spoiler", "🙈 Без описания, под спойлером", "Скрыть фото или видео до нажатия", caption, markup),
             _inline_result("recognize_music", "🎵 Распознать музыку", "Показать список треков текстом", "🎵 Подготавливаю распознавание…", markup),
         ],
         cache_time=0,
@@ -178,7 +179,7 @@ async def chosen_download(result: ChosenInlineResult, session: AsyncSession, bot
         "download_spoiler",
         "download_no_description_spoiler",
     )
-    if await try_deliver_cached_video(
+    if not uses_post_downloader(url) and await try_deliver_cached_video(
         bot,
         session,
         url,
