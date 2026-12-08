@@ -1,3 +1,5 @@
+import logging
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -37,17 +39,33 @@ class RuntimeConfigTests(unittest.TestCase):
         self.assertFalse(engine.echo)
 
     @patch("utils.logging_config.logging.basicConfig")
-    def test_bot_log_uses_bounded_rotation(self, basic_config):
-        configure_logging()
-        handlers = basic_config.call_args.kwargs["handlers"]
-        try:
-            rotating = next(handler for handler in handlers if hasattr(handler, "maxBytes"))
-            self.assertEqual(rotating.maxBytes, 45_000_000)
-            self.assertEqual(rotating.backupCount, 1)
-            self.assertEqual(rotating.encoding.lower().replace("-", ""), "utf8")
-        finally:
-            for handler in handlers:
-                handler.close()
+    def test_bot_log_discards_old_entries_without_creating_a_backup(self, basic_config):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "bot.log"
+            backup_path = log_path.with_suffix(".log.1")
+            log_path.write_text("old entry\n", encoding="utf-8")
+            backup_path.write_text("archived entry\n", encoding="utf-8")
+            with patch("utils.logging_config._LOG_PATH", log_path):
+                configure_logging()
+
+            handlers = basic_config.call_args.kwargs["handlers"]
+            try:
+                file_handler = next(handler for handler in handlers if isinstance(handler, logging.FileHandler))
+                self.assertEqual(file_handler.maxBytes, 45_000_000)
+                self.assertEqual(file_handler.encoding.lower().replace("-", ""), "utf8")
+                self.assertFalse(backup_path.exists())
+                self.assertEqual(log_path.read_text(encoding="utf-8"), "old entry\n")
+
+                file_handler.maxBytes = 20
+                logger = logging.Logger("test_bot_log", level=logging.INFO)
+                logger.addHandler(file_handler)
+                logger.info("new entry")
+                logger.info("next")
+                self.assertEqual(log_path.read_text(encoding="utf-8"), "new entry\nnext\n")
+                self.assertEqual(list(log_path.parent.iterdir()), [log_path])
+            finally:
+                for handler in handlers:
+                    handler.close()
 
 
 class CachedDeliveryTests(unittest.IsolatedAsyncioTestCase):
