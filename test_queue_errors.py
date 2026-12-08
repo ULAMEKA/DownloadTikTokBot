@@ -97,7 +97,7 @@ class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
 
         message = show_error.await_args.args[4]
         self.assertNotIn("другое качество", message.lower())
-        self.assertIn("Попробуйте другое видео или повторите позже.", message)
+        self.assertIn("Видео больше 2 ГБ. Выберите ролик меньшего размера.", message)
 
     async def test_split_failure_message_offers_an_available_action(self):
         source_url = "https://www.tiktok.com/@author/video/123"

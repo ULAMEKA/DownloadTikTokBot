@@ -605,16 +605,12 @@ class VideoQualityTests(unittest.TestCase):
             self.assertEqual(len(outcome.parts), 1)
             self.assertEqual(outcome.parts[0].stat().st_size, 5)
 
-    def test_local_mode_splits_over_two_gigabytes_and_rejects_over_five(self):
+    def test_local_mode_accepts_two_gigabytes_and_rejects_larger_videos(self):
         limit = 2_000_000_000
-        source_limit = 5_000_000_000
         real_stat = Path.stat
         sizes = {
             "whole.mp4": limit,
-            "large.mp4": limit + 1,
-            "too_large.mp4": source_limit + 1,
-            "part_000.mp4": limit,
-            "part_001.mp4": 1,
+            "too_large.mp4": limit + 1,
         }
 
         def stat_by_name(path, *args, **kwargs):
@@ -622,45 +618,29 @@ class VideoQualityTests(unittest.TestCase):
                 return SimpleNamespace(st_size=sizes[path.name])
             return real_stat(path, *args, **kwargs)
 
-        def split_file(command, **_kwargs):
-            directory = Path(command[-1]).parent
-            for name in ("part_000.mp4", "part_001.mp4"):
-                (directory / name).touch()
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             whole_path = root / "whole.mp4"
             with (
                 patch.object(queue, "VIDEO_DIR", root),
-                patch.object(queue, "LOCAL_BOT_API_URL", "http://127.0.0.1:8081"),
                 patch.object(queue, "MAX_TELEGRAM_PART_BYTES", limit),
-                patch.object(queue, "MAX_SOURCE_VIDEO_BYTES", source_limit),
                 patch.object(Path, "stat", stat_by_name),
-                patch.object(queue.subprocess, "run", side_effect=split_file) as ffmpeg,
+                patch.object(queue.subprocess, "run") as ffmpeg,
             ):
                 whole = queue._split_video(whole_path, 2000)
                 self.assertEqual(whole.parts, [whole_path])
-                ffmpeg.assert_not_called()
-                self.assertFalse(queue._source_video_too_large(source_limit))
                 with self.assertRaises(queue.VideoTooLargeError):
                     queue._split_video(root / "too_large.mp4", 2000)
                 ffmpeg.assert_not_called()
-                self.assertIn("5 ГБ", queue._source_size_limit_message())
 
-                split = queue._split_video(root / "large.mp4", 2000)
-                self.assertEqual(len(split.parts), 2)
-                self.assertEqual(list(queue._media_batch_bounds(split.parts)), [(0, 1), (1, 2)])
-                ffmpeg.assert_called_once()
-
-    def test_selected_streams_over_five_gigabytes_are_rejected_before_download(self):
+    def test_selected_streams_over_two_gigabytes_are_rejected_before_download(self):
         info = {
             "formats": [
-                {"format_id": "video", "filesize": 5_000_000_000},
+                {"format_id": "video", "filesize": 2_000_000_000},
                 {"format_id": "audio", "filesize": 1},
             ],
         }
         with (
-            patch.object(queue, "MAX_SOURCE_VIDEO_BYTES", 5_000_000_000),
             patch.object(queue, "_load_info_snapshot", return_value=info),
             patch.object(queue.yt_dlp, "YoutubeDL") as downloader,
         ):

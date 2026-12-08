@@ -120,11 +120,10 @@ TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
 запустите бота с новым адресом. Если сервер запущен в отдельном контейнере,
 укажите адрес, доступный из контейнера бота.
 
-В локальном режиме бот принимает исходные видео до **5 ГБ**. Файлы до
-**2 000 МБ** отправляются целиком, а более крупные видео делятся на части до
-**2 000 МБ** каждая. Для большого ролика требуется место на диске для исходника
-и временных частей. Без `TELEGRAM_BOT_API_URL` бот использует облачный API
-с лимитом **1 ГБ** на исходник и порогом разбиения **48 МБ**.
+Лимит на исходное видео — **2 ГБ**. Через локальный Bot API бот может
+отправить видео такого размера одним файлом. Без `TELEGRAM_BOT_API_URL` бот
+использует облачный API и делит обычные видео на части до **48 МБ**. При
+разбиении требуется место на диске для исходника и временных частей.
 
 ### Использование
 
@@ -310,11 +309,10 @@ When migrating an existing bot, stop it and call
 starting it with the local endpoint. For separate containers, use an address
 the bot container can reach.
 
-Local mode accepts source videos up to **5 GB**. Files up to **2,000 MB** are
-sent as single uploads, and larger videos are split into parts of up to
-**2,000 MB** each. Allow disk space for both the source and temporary parts.
-With `TELEGRAM_BOT_API_URL` unset, the bot uses the cloud API with a **1 GB**
-source limit and a **48 MB** split threshold.
+The source video limit is **2 GB**. With the local Bot API, the bot can send
+a video of that size in a single upload. With `TELEGRAM_BOT_API_URL` unset,
+the bot uses the cloud API and splits regular videos into parts of up to
+**48 MB**. Splitting requires disk space for both the source and the parts.
 
 ### Usage
 

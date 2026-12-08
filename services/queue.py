@@ -399,8 +399,6 @@ def _source_video_too_large(size: int | None) -> bool:
 
 def _source_size_limit_message() -> str:
     limit_gb = MAX_SOURCE_VIDEO_BYTES // 1_000_000_000
-    if limit_gb == 1:
-        return "❌ Видео больше 1 ГБ. Попробуйте другое видео или повторите позже."
     return f"❌ Видео больше {limit_gb} ГБ. Выберите ролик меньшего размера."
 
 
