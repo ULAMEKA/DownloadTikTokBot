@@ -5,7 +5,20 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 
 
-LOCAL_BOT_API_URL = os.getenv("TELEGRAM_BOT_API_URL", "").strip().rstrip("/")
+def _configured_local_bot_api_url() -> str:
+    mode = os.getenv("TELEGRAM_BOT_API_MODE", "").strip().lower()
+    if mode == "cloud":
+        return ""
+    if mode not in {"", "local"}:
+        raise ValueError("TELEGRAM_BOT_API_MODE должен быть cloud или local")
+
+    base_url = os.getenv("TELEGRAM_BOT_API_URL", "").strip().rstrip("/")
+    if mode == "local" and not base_url:
+        raise ValueError("Для TELEGRAM_BOT_API_MODE=local укажите TELEGRAM_BOT_API_URL")
+    return base_url
+
+
+LOCAL_BOT_API_URL = _configured_local_bot_api_url()
 MAX_TELEGRAM_UPLOAD_BYTES = 2_000_000_000 if LOCAL_BOT_API_URL else 48_000_000
 MAX_SOURCE_VIDEO_BYTES = 2_000_000_000
 LOCAL_UPLOAD_TIMEOUT_SECONDS = 3600

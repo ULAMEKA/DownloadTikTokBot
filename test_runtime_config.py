@@ -1,4 +1,5 @@
 import logging
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,10 +9,29 @@ import promo
 import services.queue as queue
 from db.session import engine
 from utils.logging_config import configure_logging
-from utils.telegram_api import create_bot_api_session
+from utils.telegram_api import _configured_local_bot_api_url, create_bot_api_session
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    def test_api_mode_controls_whether_local_address_is_used(self):
+        local_url = "http://127.0.0.1:8081"
+        cases = (
+            ({}, ""),
+            ({"TELEGRAM_BOT_API_URL": f" {local_url}/ "}, local_url),
+            ({"TELEGRAM_BOT_API_MODE": "cloud", "TELEGRAM_BOT_API_URL": local_url}, ""),
+            ({"TELEGRAM_BOT_API_MODE": "local", "TELEGRAM_BOT_API_URL": local_url}, local_url),
+        )
+        for env, expected in cases:
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(_configured_local_bot_api_url(), expected)
+
+    def test_api_mode_reports_misconfiguration(self):
+        cases = (("local", "TELEGRAM_BOT_API_URL"), ("typo", "TELEGRAM_BOT_API_MODE"))
+        for mode, error in cases:
+            with self.subTest(mode=mode), patch.dict(os.environ, {"TELEGRAM_BOT_API_MODE": mode}, clear=True):
+                with self.assertRaisesRegex(ValueError, error):
+                    _configured_local_bot_api_url()
+
     def test_local_bot_api_session_uses_configured_endpoint(self):
         self.assertIsNone(create_bot_api_session(""))
         session = create_bot_api_session("http://127.0.0.1:8081/")

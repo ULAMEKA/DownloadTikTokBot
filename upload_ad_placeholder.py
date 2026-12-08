@@ -9,17 +9,18 @@ from aiogram.types import FSInputFile
 from dotenv import load_dotenv
 
 from promo import AD_PLACEHOLDER_HTML, AD_PLACEHOLDER_IMAGE, AD_PLACEHOLDER_PHOTO_FILE_ID_PATH
-from utils.telegram_api import create_bot_api_session
 
 
 async def main() -> None:
     load_dotenv()
+    from utils.telegram_api import create_bot_api_session
+
     token = os.getenv("TOKEN")
     storage_chat_id = os.getenv("STORAGE_CHAT_ID")
     if not token or not storage_chat_id:
         raise SystemExit("TOKEN and STORAGE_CHAT_ID are required")
 
-    bot = Bot(token=token, session=create_bot_api_session(os.getenv("TELEGRAM_BOT_API_URL", "").strip()))
+    bot = Bot(token=token, session=create_bot_api_session())
     try:
         message = await bot.send_photo(
             chat_id=storage_chat_id,

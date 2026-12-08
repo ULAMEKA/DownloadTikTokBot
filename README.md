@@ -106,24 +106,33 @@ Linux/macOS:
 
 Бот работает через long polling. Остановить его можно сочетанием `Ctrl+C`.
 
-### Локальный Telegram Bot API
+### Переключение Telegram Bot API
 
-Запустите [Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api#usage)
-с флагом `--local` и укажите его базовый адрес в `.env`.
+В `.env` установите `TELEGRAM_BOT_API_MODE=cloud` для облачного API или
+`TELEGRAM_BOT_API_MODE=local` для локального. Бот читает режим при запуске.
 
 ```dotenv
+TELEGRAM_BOT_API_MODE=cloud
 TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
 ```
 
-Для перевода действующего бота сначала остановите его и выполните
-[`logOut`](https://core.telegram.org/bots/api#logout) на облачном Bot API, затем
-запустите бота с новым адресом. Если сервер запущен в отдельном контейнере,
-укажите адрес, доступный из контейнера бота.
+Для режима `local` запустите сервер с флагом `--local` и укажите базовый
+адрес, доступный боту. Для режима `cloud` адрес можно оставить в `.env`.
+Старый конфиг без `TELEGRAM_BOT_API_MODE` выбирает локальный API при
+заполненном `TELEGRAM_BOT_API_URL` и облачный при пустом.
+[Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api#usage)
+
+Перед переходом на локальный API остановите бота и вызовите `logOut` на
+облачном API. При возврате в облако вызовите `logOut` на локальном сервере,
+если он доступен. Затем запустите бота с выбранным режимом. После `logOut`
+на облачном API Telegram блокирует возврат в облако на 10 минут.
+[Документация `logOut`](https://core.telegram.org/bots/api#logout) ·
+[Возврат в облако](https://github.com/tdlib/telegram-bot-api/issues/324)
 
 Лимит на исходное видео — **2 ГБ**. Через локальный Bot API бот может
-отправить видео такого размера одним файлом. Без `TELEGRAM_BOT_API_URL` бот
-использует облачный API и делит обычные видео на части до **48 МБ**. При
-разбиении требуется место на диске для исходника и временных частей.
+отправить видео такого размера одним файлом. В облачном режиме бот делит
+обычные видео на части до **48 МБ**. При разбиении требуется место на диске
+для исходника и временных частей.
 
 ### Использование
 
@@ -295,24 +304,33 @@ Linux/macOS:
 
 The bot uses long polling. Stop it with `Ctrl+C`.
 
-### Local Telegram Bot API
+### Switching Telegram Bot API modes
 
-Start [Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api#usage)
-with `--local` and set its base URL in `.env`.
+In `.env`, set `TELEGRAM_BOT_API_MODE=cloud` for the cloud API or
+`TELEGRAM_BOT_API_MODE=local` for the local API. The bot reads the mode at startup.
 
 ```dotenv
+TELEGRAM_BOT_API_MODE=cloud
 TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
 ```
 
-When migrating an existing bot, stop it and call
-[`logOut`](https://core.telegram.org/bots/api#logout) on the cloud Bot API before
-starting it with the local endpoint. For separate containers, use an address
-the bot container can reach.
+For `local`, start the server with `--local` and set a base URL the bot can
+reach. For `cloud`, you can leave the URL in `.env`. Existing configurations
+without `TELEGRAM_BOT_API_MODE` use the local API when `TELEGRAM_BOT_API_URL`
+has a value and the cloud API otherwise.
+[Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api#usage)
+
+Before moving to the local API, stop the bot and call `logOut` on the cloud
+API. When returning to the cloud, call `logOut` on the local server if it is
+reachable. Then start the bot in the selected mode. After `logOut` on the
+cloud API, Telegram blocks cloud login for 10 minutes.
+[`logOut` documentation](https://core.telegram.org/bots/api#logout) ·
+[Returning to the cloud](https://github.com/tdlib/telegram-bot-api/issues/324)
 
 The source video limit is **2 GB**. With the local Bot API, the bot can send
-a video of that size in a single upload. With `TELEGRAM_BOT_API_URL` unset,
-the bot uses the cloud API and splits regular videos into parts of up to
-**48 MB**. Splitting requires disk space for both the source and the parts.
+a video of that size in a single upload. In cloud mode, the bot splits regular
+videos into parts of up to **48 MB**. Splitting requires disk space for both
+the source and the parts.
 
 ### Usage
 
