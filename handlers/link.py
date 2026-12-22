@@ -542,4 +542,6 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
 
 @link.message(F.chat.type == ChatType.PRIVATE)
 async def handle_unsupported_link(message: Message, state: FSMContext):
-    await message.answer("Пришли ссылку на публикацию или ролик, например из TikTok, Instagram, X, Threads или YouTube.")
+    await message.answer(
+        "Пришли видео, аудиофайл или ссылку на публикацию, например из TikTok, Instagram, X, Threads или YouTube."
+    )

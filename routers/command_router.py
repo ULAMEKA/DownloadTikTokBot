@@ -41,7 +41,12 @@ async def start_handler(
     if payload.startswith(VIDEO_START_PREFIX):
         await _start_video_deep_link(message, session, payload)
         return
-    await message.answer("Пришли ссылку на публикацию или ролик из TikTok, Instagram, X, Threads, YouTube или другой поддерживаемой площадки.")
+    await message.answer(
+        "Пришли ссылку на публикацию или ролик из TikTok, Instagram, X, Threads, YouTube или другой поддерживаемой площадки.\n\n"
+        "Можешь отправить видео — сделаю кружок, распознаю музыку или извлеку MP3. "
+        "Если пришлёшь аудиофайл, сразу попробую определить трек.\n\n"
+        "В группе упомяни меня в ответе на видео или аудио."
+    )
 
 
 def _video_identity_from_payload(payload: str) -> MediaIdentity | None:

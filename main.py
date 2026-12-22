@@ -9,6 +9,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from handlers.link import link
+from handlers.telegram_media import router as telegram_media_router
 from middleware.db_session import DBSessionMiddleware
 from routers.command_router import commands_router
 from routers.inline_router import inline_router
@@ -45,6 +46,7 @@ async def main():
     queue_task.add_done_callback(_log_queue_task_exit)
     dp.include_routers(
         commands_router,
+        telegram_media_router,
         link,
         inline_router,
     )

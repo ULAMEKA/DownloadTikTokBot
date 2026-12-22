@@ -17,6 +17,16 @@ Telegram-бот на `aiogram` для загрузки видео из TikTok и
 - Меню выбора качества больше не показывается. Фото-галереи по-прежнему
   собираются в MP4 с исходным треком, если он доступен.
 - Работает в личных сообщениях, группах и inline-режиме.
+- В личке отправьте видео и выберите кружок (первые 60 секунд), распознавание
+  музыки или извлечение MP3. Для аудиофайлов распознавание запускается сразу.
+  Видео и аудио можно также отправить как документы.
+- В группе ответьте на видео или аудио сообщением с `@dwlttbot` или укажите
+  бота в подписи к файлу. Меню доступно автору запроса 10 минут, до первого
+  выбора или перезапуска бота.
+- Бот не добавляет такие вложения и результаты в медиакеш или канал хранения.
+  Для распознавания используется ShazamIO. После обработки временные файлы удаляются.
+  Через облачный Bot API скачиваются вложения до 20 МБ, через локальный — до 2 ГБ.
+  Для локального Bot API процессу бота нужен доступ к путям, возвращаемым `getFile`.
 - В личном чате и inline-режиме позволяет убрать описание, скрыть видео под
   спойлером или применить оба варианта.
 - Кешированные видео отправляются по Telegram `file_id` сразу после выбора режима
@@ -217,6 +227,16 @@ Deno или совместимую версию Node.js в `PATH`.
 - The quality-selection menu is no longer shown. Photo galleries are still
   assembled into MP4 with the original track when available.
 - Works in private chats, groups, and inline mode.
+- Send a video in a private chat to make a video note (first 60 seconds),
+  identify music, or extract an MP3. Audio files trigger recognition automatically.
+  Video and audio documents also work.
+- In groups, mention `@dwlttbot` in a reply to the media or in the attachment
+  caption. Only the requester can use the menu. It expires after one selection,
+  ten minutes, or a restart.
+- Attachments and results bypass the media cache and storage channel. Recognition
+  uses ShazamIO. Temporary files are removed after processing. Incoming files
+  are limited to 20 MB with the cloud Bot API or 2 GB with a local Bot API.
+  The bot process needs access to the paths returned by the local server's `getFile`.
 - In private chats and inline mode, it can omit the description, hide the video
   behind a spoiler, or apply both options.
 - Cached videos are sent with Telegram `file_id` immediately after a delivery
