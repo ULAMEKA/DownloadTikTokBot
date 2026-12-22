@@ -130,6 +130,7 @@ QUEUE_LIMIT_MESSAGE = (
 _placeholder_ready_at: dict[tuple[str, int], float] = {}
 _inline_placeholder_ready_at: dict[str, float] = {}
 _enqueue_lock = asyncio.Lock()
+media_work_lock = asyncio.Lock()
 _queue_wakeup = asyncio.Event()
 _ydl_lock = threading.Lock()
 _music_bot_username_cache: str | None = None
@@ -1025,7 +1026,7 @@ def _parse_frame_rate(value: object) -> float | None:
         return None
 
 
-def _probe_media_with_ffprobe(path: Path) -> MediaProbe | None:
+def _probe_media_with_ffprobe(path: Path, input_options: tuple[str, ...] = ()) -> MediaProbe | None:
     if not FFPROBE_EXE:
         return None
     try:
@@ -1036,11 +1037,14 @@ def _probe_media_with_ffprobe(path: Path) -> MediaProbe | None:
                 "-show_streams",
                 "-show_format",
                 "-of", "json",
+                *input_options,
                 str(path),
             ],
             check=True,
             capture_output=True,
             text=True,
+            timeout=30,
+            errors="replace",
         )
         data = json.loads(result.stdout)
     except Exception:
@@ -1118,15 +1122,17 @@ def _probe_media_with_ffprobe(path: Path) -> MediaProbe | None:
     )
 
 
-def _probe_media(path: Path) -> MediaProbe:
-    probe = _probe_media_with_ffprobe(path)
+def _probe_media(path: Path, input_options: tuple[str, ...] = ()) -> MediaProbe:
+    probe = _probe_media_with_ffprobe(path, input_options)
     if probe is not None:
         return probe
 
     result = subprocess.run(
-        [FFMPEG_EXE, "-hide_banner", "-i", str(path)],
+        [FFMPEG_EXE, "-hide_banner", *input_options, "-i", str(path)],
         capture_output=True,
         text=True,
+        timeout=30,
+        errors="replace",
     )
     output = "\n".join(part for part in (result.stdout, result.stderr) if part)
     duration_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", output)
@@ -1735,10 +1741,13 @@ def _download_media(
         raise
 
 
-def _convert_download(source: Path, output: Path, *, audio_only: bool) -> None:
-    command = [FFMPEG_EXE, "-loglevel", "error", "-y", "-i", str(source)]
+def _convert_download(
+    source: Path, output: Path, *, audio_only: bool,
+    input_options: tuple[str, ...] = (), probe: MediaProbe | None = None,
+) -> None:
+    command = [FFMPEG_EXE, "-loglevel", "error", "-y", *input_options, "-i", str(source)]
     if audio_only:
-        if not _probe_media(source).has_audio:
+        if not (probe or _probe_media(source, input_options)).has_audio:
             raise MissingAudioError
         command.extend(("-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "128k"))
     else:
@@ -1754,8 +1763,10 @@ def _convert_download(source: Path, output: Path, *, audio_only: bool) -> None:
             "-c:a", "aac", "-b:a", "96k", "-af", "apad", "-shortest",
             "-movflags", "+faststart",
         ))
+    if input_options:
+        command.extend(("-fs", str(MAX_TELEGRAM_PART_BYTES + 1)))
     command.extend(("-map_metadata", "-1", str(output)))
-    subprocess.run(command, check=True, capture_output=True)
+    subprocess.run(command, check=True, capture_output=True, timeout=300 if input_options else None)
 
 
 def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
@@ -2769,24 +2780,37 @@ def _probe_duration(video_path: Path) -> float | None:
     return _probe_media(video_path).duration
 
 
-def _extract_music_chunk(video_path: Path, start: int, output_path: Path) -> None:
+def _extract_music_chunk(video_path: Path, start: int, output_path: Path, *input_options: str) -> None:
     subprocess.run(
         [
             FFMPEG_EXE, "-loglevel", "error", "-y",
-            "-ss", str(start), "-t", str(MUSIC_CHUNK_SECONDS), "-i", str(video_path),
+            "-ss", str(start), "-t", str(MUSIC_CHUNK_SECONDS), *input_options, "-i", str(video_path),
             "-vn", "-map", "0:a:0", "-ac", "1", "-ar", "16000",
             "-c:a", "pcm_s16le", str(output_path),
         ],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        timeout=30,
     )
+
+
+async def run_media_work(function, *args, **kwargs):
+    """Keep the working directory alive until the FFmpeg thread has stopped."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 async def _recognize_music_tracks(
     video_path: Path,
     duration: float | None,
     metrics: JobStageMetrics | None = None,
+    *,
+    input_options: tuple[str, ...] = (),
 ) -> str | None:
     """Recognize sequential 15-second audio chunks without risking video delivery."""
     try:
@@ -2803,7 +2827,6 @@ async def _recognize_music_tracks(
             logging.info("Не удалось определить длительность для распознавания музыки: %s", video_path)
             return None
 
-        loop = asyncio.get_running_loop()
         tracks: list[MusicTrack] = []
         audio_chunks = 0
         successful_responses = 0
@@ -2813,8 +2836,8 @@ async def _recognize_music_tracks(
                 chunk_path = Path(temp_dir) / f"{start:06d}.wav"
                 try:
                     with _job_stage(metrics, "prepare"):
-                        await loop.run_in_executor(
-                            None, _extract_music_chunk, video_path, start, chunk_path
+                        await run_media_work(
+                            _extract_music_chunk, video_path, start, chunk_path, *input_options
                         )
                 except subprocess.CalledProcessError:
                     chunk_path.unlink(missing_ok=True)
@@ -2837,7 +2860,8 @@ async def _recognize_music_tracks(
                     chunk_path.unlink(missing_ok=True)
 
         if not audio_chunks:
-            return ""
+            # Uploaded media was already probed for an audio stream.
+            return None if input_options else ""
         if not successful_responses:
             return None
         return _format_music_tracks(tracks) or ""
@@ -4372,18 +4396,26 @@ async def process_queue(bot: Bot) -> None:
         job: QueueJob | None = None
         try:
             job = await _wait_for_next_job()
-            if job.is_music:
-                await _process_music_job(
-                    bot,
-                    job,
-                    job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
-                )
-            elif job.direct_mode in CONVERTED_DOWNLOAD_MODES:
-                await _process_converted_download(bot, job)
-            elif job.tiktok_link and uses_post_downloader(job.tiktok_link):
-                await _process_post_job(bot, job)
-            else:
-                await _process_video_job(bot, job)
+            recheck_priority = job.is_music and media_work_lock.locked()
+            async with media_work_lock:
+                if recheck_priority:
+                    # A video may have arrived while an attachment held the worker.
+                    job = None
+                    job = await _load_next_job()
+                    if job is None:
+                        continue
+                if job.is_music:
+                    await _process_music_job(
+                        bot,
+                        job,
+                        job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
+                    )
+                elif job.direct_mode in CONVERTED_DOWNLOAD_MODES:
+                    await _process_converted_download(bot, job)
+                elif job.tiktok_link and uses_post_downloader(job.tiktok_link):
+                    await _process_post_job(bot, job)
+                else:
+                    await _process_video_job(bot, job)
         except asyncio.CancelledError:
             raise
         except Exception:
