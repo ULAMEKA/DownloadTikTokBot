@@ -824,7 +824,7 @@ class PrivateInspectionTests(unittest.IsolatedAsyncioTestCase):
         placeholder = SimpleNamespace(message_id=55, delete=AsyncMock())
         callback = SimpleNamespace(
             from_user=SimpleNamespace(id=42),
-            message=SimpleNamespace(answer_photo=AsyncMock(return_value=placeholder)),
+            message=SimpleNamespace(answer_animation=AsyncMock(return_value=placeholder)),
             answer=AsyncMock(),
         )
         captured_filename = None

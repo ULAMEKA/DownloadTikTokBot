@@ -412,7 +412,7 @@ class HandlerCacheFastPathTests(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(id=-100, type="group"),
             from_user=SimpleNamespace(id=42),
             message_id=321,
-            reply_photo=AsyncMock(),
+            reply_animation=AsyncMock(),
             reply=AsyncMock(),
         )
 
@@ -428,7 +428,7 @@ class HandlerCacheFastPathTests(unittest.IsolatedAsyncioTestCase):
             await link_handler.handle_video_link_group(message, SimpleNamespace(), SimpleNamespace())
 
         self.assertEqual(deliver.await_args.kwargs["reply_to_message_id"], 321)
-        message.reply_photo.assert_not_awaited()
+        message.reply_animation.assert_not_awaited()
         enqueue.assert_not_awaited()
         hold.assert_not_called()
 
@@ -440,7 +440,7 @@ class HandlerCacheFastPathTests(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(id=-100, type="group"),
             from_user=SimpleNamespace(id=42),
             message_id=321,
-            reply_photo=AsyncMock(return_value=placeholder),
+            reply_animation=AsyncMock(return_value=placeholder),
             reply=AsyncMock(),
         )
 
@@ -454,7 +454,7 @@ class HandlerCacheFastPathTests(unittest.IsolatedAsyncioTestCase):
         ):
             await link_handler.handle_video_link_group(message, SimpleNamespace(), SimpleNamespace())
 
-        message.reply_photo.assert_awaited_once()
+        message.reply_animation.assert_awaited_once()
         enqueue.assert_awaited_once()
 
     async def test_inline_cache_hits_pass_bare_id_and_flags_without_queue_work(self):
@@ -522,7 +522,7 @@ class HandlerCacheFastPathTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value="https://www.tiktok.com/@a/video/123"),
             ),
             patch("routers.inline_router.try_deliver_cached_video", AsyncMock(return_value=False)),
-            patch("routers.inline_router.AD_PLACEHOLDER_PHOTO_FILE_ID", None),
+            patch("routers.inline_router.AD_PLACEHOLDER_ANIMATION_FILE_ID", None),
             patch("routers.inline_router.enqueue_download", AsyncMock(return_value=False)) as enqueue,
         ):
             await inline_handler.chosen_download(result, SimpleNamespace(), bot)

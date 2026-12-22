@@ -11,17 +11,17 @@ BOT_PROMO_HTML = (
 TELEGRAM_PROFILE = "@polarisim"
 TELEGRAM_PROFILE_LINK = '<a href="tg://resolve?domain=polarisim">@polarisim</a>'
 AD_PLACEHOLDER_HTML = f"Здесь могла быть ваша реклама. Заказать - {TELEGRAM_PROFILE_LINK}"
-AD_PLACEHOLDER_IMAGE = Path(__file__).parent / "assets" / "ad_placeholder.png"
-AD_PLACEHOLDER_PHOTO_FILE_ID_PATH = (
-    Path(__file__).parent / "assets" / "ad_placeholder.file_id"
+AD_PLACEHOLDER_ANIMATION = Path(__file__).parent / "assets" / "video_loading_minimal.gif"
+AD_PLACEHOLDER_ANIMATION_FILE_ID_PATH = (
+    Path(__file__).parent / "assets" / "video_loading_minimal.file_id"
 )
 try:
-    AD_PLACEHOLDER_PHOTO_FILE_ID = (
-        AD_PLACEHOLDER_PHOTO_FILE_ID_PATH.read_text(encoding="utf-8").strip()
+    AD_PLACEHOLDER_ANIMATION_FILE_ID = (
+        AD_PLACEHOLDER_ANIMATION_FILE_ID_PATH.read_text(encoding="utf-8").strip()
         or None
     )
 except FileNotFoundError:
-    AD_PLACEHOLDER_PHOTO_FILE_ID = None
+    AD_PLACEHOLDER_ANIMATION_FILE_ID = None
 
 
 def loading_placeholder_caption(position: int | None = None) -> str:

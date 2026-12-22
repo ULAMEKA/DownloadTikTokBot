@@ -1,4 +1,4 @@
-"""Upload the inline placeholder photo to Telegram storage once."""
+"""Upload the inline placeholder animation to Telegram storage once."""
 
 import asyncio
 import os
@@ -8,7 +8,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import FSInputFile
 from dotenv import load_dotenv
 
-from promo import AD_PLACEHOLDER_HTML, AD_PLACEHOLDER_IMAGE, AD_PLACEHOLDER_PHOTO_FILE_ID_PATH
+from promo import AD_PLACEHOLDER_HTML, AD_PLACEHOLDER_ANIMATION, AD_PLACEHOLDER_ANIMATION_FILE_ID_PATH
 
 
 async def main() -> None:
@@ -22,15 +22,18 @@ async def main() -> None:
 
     bot = Bot(token=token, session=create_bot_api_session())
     try:
-        message = await bot.send_photo(
+        message = await bot.send_animation(
             chat_id=storage_chat_id,
-            photo=FSInputFile(str(AD_PLACEHOLDER_IMAGE)),
+            animation=FSInputFile(AD_PLACEHOLDER_ANIMATION),
             caption=AD_PLACEHOLDER_HTML,
             parse_mode=ParseMode.HTML,
         )
-        file_id = message.photo[-1].file_id
-        AD_PLACEHOLDER_PHOTO_FILE_ID_PATH.write_text(file_id + "\n", encoding="utf-8")
-        print(f"Saved {AD_PLACEHOLDER_PHOTO_FILE_ID_PATH}: {file_id}")
+        if not message.animation:
+            raise RuntimeError("Telegram did not return an animation")
+        file_id = message.animation.file_id
+        AD_PLACEHOLDER_ANIMATION_FILE_ID_PATH.write_text(file_id + "\n", encoding="utf-8")
+        print(f"Uploaded animation in message {message.message_id} ({message.animation.width}x{message.animation.height})")
+        print(f"Saved {AD_PLACEHOLDER_ANIMATION_FILE_ID_PATH}")
     finally:
         await bot.session.close()
 

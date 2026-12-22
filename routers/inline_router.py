@@ -9,7 +9,7 @@ from aiogram.types import (
     InlineQuery,
     InlineQueryResultArticle,
     InlineQueryResultsButton,
-    InputMediaPhoto,
+    InputMediaAnimation,
     InputTextMessageContent,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models import DownloadQueue, MusicRequest
 from caption import source_link
-from promo import AD_PLACEHOLDER_PHOTO_FILE_ID, loading_placeholder_caption
+from promo import AD_PLACEHOLDER_ANIMATION_FILE_ID, loading_placeholder_caption
 from services.queue import (
     QUEUE_LIMIT_MESSAGE,
     enqueue_download,
@@ -207,11 +207,11 @@ async def chosen_download(result: ChosenInlineResult, session: AsyncSession, bot
     )
 
     try:
-        if raw_inline_message_id and AD_PLACEHOLDER_PHOTO_FILE_ID:
+        if raw_inline_message_id and AD_PLACEHOLDER_ANIMATION_FILE_ID:
             await bot.edit_message_media(
                 inline_message_id=raw_inline_message_id,
-                media=InputMediaPhoto(
-                    media=AD_PLACEHOLDER_PHOTO_FILE_ID,
+                media=InputMediaAnimation(
+                    media=AD_PLACEHOLDER_ANIMATION_FILE_ID,
                     caption=loading_placeholder_caption(),
                     parse_mode="HTML",
                     show_caption_above_media=True,

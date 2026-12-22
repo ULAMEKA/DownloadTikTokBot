@@ -75,8 +75,9 @@ STORAGE_CHAT_ID=-1001234567890
 администратором указанного канала.
 
 После копирования проекта на сервер один раз выполните `.venv/bin/python
-upload_ad_placeholder.py`. Скрипт отправит картинку-заглушку в storage-канал и
-сохранит Telegram `file_id` локально для inline-режима.
+upload_ad_placeholder.py`. Скрипт отправит GIF загрузки в storage-канал и
+сохранит `file_id` в `assets/video_loading_minimal.file_id`. Если GIF уже загружена
+этим ботом, можно скопировать этот файл на сервер до запуска бота.
 
 ### Настройка BotFather
 
@@ -274,8 +275,9 @@ is required to deliver uncached videos in inline mode. Add the bot to that
 channel as an administrator.
 
 After copying the project to the server, run `.venv/bin/python
-upload_ad_placeholder.py` once. The script sends the placeholder image to the
-storage channel and saves its Telegram `file_id` locally for inline mode.
+upload_ad_placeholder.py` once. The script sends the loading GIF to the
+storage channel and saves its Telegram `file_id` in `assets/video_loading_minimal.file_id`.
+If the same bot already uploaded the GIF, copy that file to the server before startup.
 
 ### BotFather setup
 

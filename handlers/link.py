@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from caption import source_link
 from db.models import DownloadQueue, MusicRequest
-from promo import AD_PLACEHOLDER_IMAGE, loading_placeholder_caption
+from promo import AD_PLACEHOLDER_ANIMATION, AD_PLACEHOLDER_ANIMATION_FILE_ID, loading_placeholder_caption
 from services.queue import (
     AUDIO_ONLY_MODE,
     CONVERTED_DOWNLOAD_MODES,
@@ -171,8 +171,8 @@ async def _start_pending_download(
                 queue_item.filename,
             )
         if callback.message:
-            placeholder = await callback.message.answer_photo(
-                photo=FSInputFile(str(AD_PLACEHOLDER_IMAGE)),
+            placeholder = await callback.message.answer_animation(
+                animation=AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION),
                 caption=loading_placeholder_caption(),
                 parse_mode=ParseMode.HTML,
             )
@@ -502,8 +502,8 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
     placeholder = None
     user_id = str(message.from_user.id if message.from_user else message.chat.id)
     try:
-        placeholder = await message.reply_photo(
-            photo=FSInputFile(str(AD_PLACEHOLDER_IMAGE)),
+        placeholder = await message.reply_animation(
+            animation=AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION),
             caption=loading_placeholder_caption(),
             parse_mode=ParseMode.HTML,
         )

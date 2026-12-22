@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.exceptions import TelegramNetworkError
+from aiogram.types import FSInputFile, InputMediaAnimation
 
 import handlers.link as link_handler
 import routers.inline_router as inline_handler
@@ -31,7 +32,7 @@ class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
         callback = SimpleNamespace(
             from_user=SimpleNamespace(id=42),
             message=SimpleNamespace(
-                answer_photo=AsyncMock(return_value=placeholder),
+                answer_animation=AsyncMock(return_value=placeholder),
                 delete=AsyncMock(),
             ),
             answer=AsyncMock(),
@@ -51,6 +52,7 @@ class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
             events.append("deadline")
 
         with (
+            patch("handlers.link.AD_PLACEHOLDER_ANIMATION_FILE_ID", None),
             patch("handlers.link.enqueue_download", side_effect=enqueue),
             patch("handlers.link.hold_placeholder", side_effect=hold),
         ):
@@ -62,6 +64,10 @@ class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
                 callback_answered=False,
             )
 
+        animation = callback.message.answer_animation.await_args.kwargs["animation"]
+        self.assertIsInstance(animation, FSInputFile)
+        self.assertEqual(Path(animation.path).name, "video_loading_minimal.gif")
+        self.assertTrue(Path(animation.path).is_file())
         self.assertEqual(events[:2], ["deadline", "enqueue"])
 
     async def test_group_deadline_exists_before_enqueue_can_wake_worker(self):
@@ -77,7 +83,7 @@ class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(id=-100, type="group"),
             from_user=SimpleNamespace(id=42),
             message_id=321,
-            reply_photo=AsyncMock(return_value=placeholder),
+            reply_animation=AsyncMock(return_value=placeholder),
             reply=AsyncMock(),
         )
         scalar = MagicMock()
@@ -93,6 +99,7 @@ class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
             events.append("deadline")
 
         with (
+            patch("handlers.link.AD_PLACEHOLDER_ANIMATION_FILE_ID", "animation-id"),
             patch("handlers.link._video_url_from_text", AsyncMock(return_value=SOURCE_URL)),
             patch("handlers.link.try_deliver_cached_video", AsyncMock(return_value=False)),
             patch("handlers.link.enqueue_download", side_effect=enqueue),
@@ -100,6 +107,7 @@ class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
         ):
             await link_handler.handle_video_link_group(message, session, SimpleNamespace())
 
+        self.assertEqual(message.reply_animation.await_args.kwargs["animation"], "animation-id")
         self.assertEqual(events[:2], ["deadline", "enqueue"])
 
     async def test_inline_deadline_exists_before_enqueue_can_wake_worker(self):
@@ -132,12 +140,15 @@ class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("routers.inline_router._canonical_url", AsyncMock(return_value=SOURCE_URL)),
             patch("routers.inline_router.try_deliver_cached_video", AsyncMock(return_value=False)),
-            patch("routers.inline_router.AD_PLACEHOLDER_PHOTO_FILE_ID", None),
+            patch("routers.inline_router.AD_PLACEHOLDER_ANIMATION_FILE_ID", "animation-id"),
             patch("routers.inline_router.enqueue_download", side_effect=enqueue),
             patch("routers.inline_router.hold_inline_placeholder", side_effect=hold),
         ):
             await inline_handler.chosen_download(result, session, bot)
 
+        media = bot.edit_message_media.await_args.kwargs["media"]
+        self.assertIsInstance(media, InputMediaAnimation)
+        self.assertEqual(media.media, "animation-id")
         self.assertEqual(events[:2], ["deadline", "enqueue"])
 
 
@@ -158,7 +169,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
             data=f"download:normal:{token}",
             from_user=SimpleNamespace(id=42),
             message=SimpleNamespace(
-                answer_photo=AsyncMock(return_value=placeholder),
+                answer_animation=AsyncMock(return_value=placeholder),
                 answer=AsyncMock(),
                 delete=AsyncMock(),
                 edit_text=AsyncMock(),
@@ -201,7 +212,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     )
 
                 self.assertIn(token, link_handler._pending)
-                callback.message.answer_photo.assert_not_awaited()
+                callback.message.answer_animation.assert_not_awaited()
                 self.assertIn(
                     "❌ Не удалось загрузить видео.",
                     callback.message.answer.await_args.args[0],
@@ -248,7 +259,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(escaped)
         self.assertIs(link_handler._pending[token], pending)
         self.assertIsNone(pending.snapshot_path)
-        callback.message.answer_photo.assert_not_awaited()
+        callback.message.answer_animation.assert_not_awaited()
         self.assertEqual(
             callback.message.answer.await_args.args[0],
             "❌ Не удалось загрузить видео.",
@@ -263,7 +274,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(id=-100, type="group"),
             from_user=SimpleNamespace(id=42),
             message_id=321,
-            reply_photo=AsyncMock(return_value=placeholder),
+            reply_animation=AsyncMock(return_value=placeholder),
             reply=AsyncMock(),
         )
 
@@ -286,7 +297,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(id=-100, type="group"),
             from_user=SimpleNamespace(id=42),
             message_id=321,
-            reply_photo=AsyncMock(side_effect=OSError("placeholder failed")),
+            reply_animation=AsyncMock(side_effect=OSError("placeholder failed")),
             reply=AsyncMock(),
         )
 
@@ -319,7 +330,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("routers.inline_router._canonical_url", AsyncMock(return_value=SOURCE_URL)),
             patch("routers.inline_router.try_deliver_cached_video", AsyncMock(return_value=False)),
-            patch("routers.inline_router.AD_PLACEHOLDER_PHOTO_FILE_ID", None),
+            patch("routers.inline_router.AD_PLACEHOLDER_ANIMATION_FILE_ID", None),
             patch(
                 "routers.inline_router.enqueue_download",
                 AsyncMock(side_effect=OSError("commit failed")),
@@ -358,7 +369,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("routers.inline_router._canonical_url", AsyncMock(return_value=SOURCE_URL)),
             patch("routers.inline_router.try_deliver_cached_video", AsyncMock(return_value=False)),
-            patch("routers.inline_router.AD_PLACEHOLDER_PHOTO_FILE_ID", "placeholder-file-id"),
+            patch("routers.inline_router.AD_PLACEHOLDER_ANIMATION_FILE_ID", "placeholder-file-id"),
             patch("routers.inline_router.enqueue_download", enqueue),
             patch("routers.inline_router.logging.exception"),
         ):
@@ -481,7 +492,7 @@ class PendingLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 delete=AsyncMock(),
                 answer=AsyncMock(),
                 edit_text=AsyncMock(),
-                answer_photo=AsyncMock(return_value=SimpleNamespace(
+                answer_animation=AsyncMock(return_value=SimpleNamespace(
                     message_id=55,
                     delete=AsyncMock(),
                     edit_caption=AsyncMock(),
