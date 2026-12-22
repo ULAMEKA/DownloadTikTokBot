@@ -2860,7 +2860,8 @@ async def _recognize_music_tracks(
                     chunk_path.unlink(missing_ok=True)
 
         if not audio_chunks:
-            return ""
+            # Uploaded media was already probed for an audio stream.
+            return None if input_options else ""
         if not successful_responses:
             return None
         return _format_music_tracks(tracks) or ""
@@ -4395,7 +4396,14 @@ async def process_queue(bot: Bot) -> None:
         job: QueueJob | None = None
         try:
             job = await _wait_for_next_job()
+            recheck_priority = job.is_music and media_work_lock.locked()
             async with media_work_lock:
+                if recheck_priority:
+                    # A video may have arrived while an attachment held the worker.
+                    job = None
+                    job = await _load_next_job()
+                    if job is None:
+                        continue
                 if job.is_music:
                     await _process_music_job(
                         bot,

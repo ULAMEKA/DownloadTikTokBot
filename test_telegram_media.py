@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,15 +24,21 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         directory.start()
         self.addCleanup(directory.stop)
         self.status = SimpleNamespace(
-            edit_text=AsyncMock(), delete=AsyncMock(), answer_audio=AsyncMock(),
-            answer_video_note=AsyncMock(), answer=AsyncMock(), reply_to_message=SimpleNamespace(message_id=23),
+            chat=SimpleNamespace(id=42), is_topic_message=True, message_thread_id=17,
+            edit_text=AsyncMock(), delete=AsyncMock(),
+            answer=AsyncMock(), answer_document=AsyncMock(),
+            reply_to_message=SimpleNamespace(message_id=23),
         )
 
         async def download(file_id, *, destination, timeout):
             self.assertEqual(file_id, "telegram-id")
             destination.write_bytes(self.source.read_bytes())
 
-        self.bot = SimpleNamespace(download=AsyncMock(side_effect=download))
+        self.bot = SimpleNamespace(
+            get_file=AsyncMock(return_value=SimpleNamespace(file_path="telegram-id", file_size=100)),
+            download_file=AsyncMock(side_effect=download),
+            send_audio=AsyncMock(), send_video_note=AsyncMock(),
+        )
 
     def tearDown(self):
         self.assertEqual(list(self.work.iterdir()), [])
@@ -52,8 +59,8 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs["reply_parameters"].message_id, 23)
             outputs.append(await asyncio.to_thread(queue._probe_media, Path(upload.path)))
 
-        self.status.answer_audio.side_effect = inspect
-        self.status.answer_video_note.side_effect = inspect
+        self.bot.send_audio.side_effect = inspect
+        self.bot.send_video_note.side_effect = inspect
         with (
             patch.object(queue, "SessionLocal") as session,
             patch.object(queue, "_upload_to_storage") as storage,
@@ -62,7 +69,7 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.process("note")
             await self.process("audio")
-        self.assertEqual(self.bot.download.await_count, 2)
+        self.assertEqual(self.bot.download_file.await_count, 2)
         note, audio = outputs
         self.assertEqual((note.width, note.height, note.audio_codec), (384, 384, "aac"))
         self.assertEqual((audio.has_video, audio.audio_codec), (False, "mp3"))
@@ -102,11 +109,11 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
     async def test_silent_video_can_become_a_note_but_not_audio(self):
         await self.make_video(audio=False)
         await self.process("note")
-        self.status.answer_video_note.assert_awaited_once()
+        self.bot.send_video_note.assert_awaited_once()
         for action in ("music", "audio"):
             await self.process(action)
             self.assertIn("аудиодорож", self.status.edit_text.await_args.args[0])
-        self.status.answer_audio.assert_not_awaited()
+        self.bot.send_audio.assert_not_awaited()
 
     async def test_invalid_document_and_playlist_cannot_supply_external_tracks(self):
         await self.make_video()
@@ -116,10 +123,10 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
             async def download(file_id, *, destination, timeout):
                 (destination.parent / "original.mp4").write_bytes(target.read_bytes())
                 destination.write_bytes(data)
-            self.bot.download.side_effect = download
+            self.bot.download_file.side_effect = download
             await self.process("audio")
             self.assertIn("формат", self.status.edit_text.await_args.args[0])
-        self.status.answer_audio.assert_not_awaited()
+        self.bot.send_audio.assert_not_awaited()
 
     async def test_long_results_and_no_match_are_not_service_errors(self):
         await self.make_video()
@@ -137,8 +144,8 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(queue, "MAX_TELEGRAM_PART_BYTES", 1):
             await self.process("audio")
             self.assertIn("слишком большой", self.status.edit_text.await_args.args[0])
-            self.status.answer_audio.assert_not_awaited()
-        self.status.answer_audio.side_effect = OSError("send failed")
+            self.bot.send_audio.assert_not_awaited()
+        self.bot.send_audio.side_effect = OSError("send failed")
         with self.assertLogs(level="WARNING"):
             await self.process("audio")
             self.assertEqual(list(self.work.iterdir()), [])
@@ -150,7 +157,7 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         async def cancel(*args, destination, **kwargs):
             destination.write_bytes(b"partial")
             raise asyncio.CancelledError
-        self.bot.download.side_effect = cancel
+        self.bot.download_file.side_effect = cancel
         with self.assertRaises(asyncio.CancelledError):
             await self.process("music")
         self.assertFalse(queue.media_work_lock.locked())
@@ -161,6 +168,72 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
             async with queue.media_work_lock:
                 job = asyncio.create_task(self.process("note"))
                 await asyncio.sleep(0)
-                self.bot.download.assert_not_awaited()
+                self.bot.download_file.assert_not_awaited()
             await job
-            self.bot.download.assert_awaited_once()
+            self.bot.download_file.assert_awaited_once()
+
+    async def test_local_api_timeout_covers_get_file_and_upload(self):
+        await self.make_video()
+        with patch.object(queue, "LOCAL_BOT_API_URL", "http://localhost:8081"):
+            await self.process("audio")
+        self.bot.get_file.assert_awaited_once_with("telegram-id", request_timeout=3600)
+        kwargs = self.bot.send_audio.await_args.kwargs
+        self.assertEqual(kwargs["request_timeout"], 3600)
+        self.assertEqual(kwargs["message_thread_id"], 17)
+
+    async def test_failed_continuation_keeps_first_page_and_sends_complete_text(self):
+        await self.make_video()
+        text = "Tracks" + "".join(f"\n{i}: " + "x" * 100 for i in range(60))
+        self.status.answer.side_effect = OSError("connection failed")
+        with patch.object(queue, "_recognize_music_tracks", return_value=text):
+            await self.process("music")
+        self.assertIn("0: ", self.status.edit_text.await_args.args[0])
+        self.assertIn("59: ", self.status.answer_document.await_args.kwargs["document"].data.decode())
+
+    async def test_failed_extractions_report_failure_instead_of_no_match(self):
+        await self.make_video()
+        with (
+            patch.dict("sys.modules", {"shazamio": SimpleNamespace(Shazam=lambda **_: object())}),
+            patch.object(queue, "_extract_music_chunk", side_effect=subprocess.CalledProcessError(1, "ffmpeg")),
+        ):
+            await self.process("music")
+        self.assertIn("Не удалось", self.status.edit_text.await_args.args[0])
+
+    async def test_queue_rechecks_priority_when_attachment_releases_lock(self):
+        music = queue.QueueJob(1, "1", "1", "song", "url", None, None, "music:queued", None)
+        video = queue.QueueJob(2, "2", "2", "clip", "url", None, None, None, None)
+        with (
+            patch.object(queue, "media_work_lock", asyncio.Lock()),
+            patch.object(queue, "_wait_for_next_job", side_effect=[music, asyncio.CancelledError]),
+            patch.object(queue, "_load_next_job", return_value=video),
+            patch.object(queue, "_process_music_job") as recognize,
+            patch.object(queue, "_process_video_job") as convert,
+        ):
+            async with queue.media_work_lock:
+                task = asyncio.create_task(queue.process_queue(self.bot))
+                await asyncio.sleep(0)
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        recognize.assert_not_awaited()
+        convert.assert_awaited_once_with(self.bot, video)
+
+    async def test_cancellation_waits_for_conversion_before_cleanup(self):
+        await self.make_video()
+        started = threading.Event()
+        release = threading.Event()
+        source_exists = []
+
+        def convert(source, output, **kwargs):
+            started.set()
+            release.wait(5)
+            source_exists.append(source.exists())
+
+        with patch.object(queue, "_convert_download", side_effect=convert):
+            task = asyncio.create_task(self.process("note"))
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            task.cancel()
+            await asyncio.sleep(.01)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(source_exists, [True])

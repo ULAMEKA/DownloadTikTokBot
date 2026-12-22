@@ -48,7 +48,8 @@ Telegram-бот на `aiogram` для загрузки видео из TikTok и
 
 ### Требования
 
-- Python 3.10 или новее.
+- Python 3.10 или новее. Для Windows рекомендуется Python 3.12, под который
+  есть готовый пакет `shazamio-core` для распознавания музыки.
 - Токен Telegram-бота от [@BotFather](https://t.me/BotFather).
 - Доступ к Telegram, TikTok и Instagram с машины, на которой запущен бот.
 
@@ -258,7 +259,8 @@ Deno или совместимую версию Node.js в `PATH`.
 
 ### Requirements
 
-- Python 3.10 or newer.
+- Python 3.10 or newer. On Windows, Python 3.12 is recommended because a
+  prebuilt `shazamio-core` package is available for music recognition.
 - A Telegram bot token from [@BotFather](https://t.me/BotFather).
 - Network access to Telegram, TikTok, and Instagram.
 
