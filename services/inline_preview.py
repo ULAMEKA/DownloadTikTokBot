@@ -17,8 +17,8 @@ from services.post_media import (
     inspect_threads_post,
 )
 from services.queue import MediaPreparationError, inspect_media
-from utils.links import is_threads_url, uses_post_downloader
-from utils.telegram_api import MAX_SOURCE_VIDEO_BYTES
+from services import settings, youtube_retry, analytics
+from utils.links import is_source_host, is_threads_url, uses_post_downloader
 
 
 class PreviewStatus(Enum):
@@ -39,6 +39,10 @@ def thumbnail_url(value: object) -> str | None:
     except ValueError:
         return None
     if url.scheme in {"http", "https"} and url.hostname and url.username is None:
+        # Never pass a social share page through as a thumbnail. Keep signed
+        # CDN image URLs intact, since changing their query breaks the image.
+        if is_source_host(url.hostname):
+            return None
         return value
     return None
 
@@ -57,7 +61,7 @@ def _preview_from_info(info: dict) -> PostPreview:
 
 def _within_source_limit(info: dict) -> bool:
     size = info.get("filesize") or info.get("filesize_approx")
-    return not isinstance(size, (int, float)) or 0 < size <= MAX_SOURCE_VIDEO_BYTES
+    return not isinstance(size, (int, float)) or 0 < size <= settings.source_limit()
 
 
 def _fast_video_within_source_limit(info: dict, selector: str) -> bool:
@@ -70,7 +74,7 @@ def _fast_video_within_source_limit(info: dict, selector: str) -> bool:
         for item in formats
         if isinstance(item, dict) and item.get("format_id") in selected_ids
     ]
-    return sum(size for size in sizes if isinstance(size, (int, float))) <= MAX_SOURCE_VIDEO_BYTES
+    return sum(size for size in sizes if isinstance(size, (int, float))) <= settings.source_limit()
 
 
 def _downloadable_post_entries(info: dict) -> Iterator[dict]:
@@ -117,7 +121,11 @@ def _inspect_preview(url: str) -> PostPreview | PreviewStatus:
     retry = False
     try:
         inspection = inspect_media(url, preview=True)
+    except youtube_retry.Busy:
+        return PreviewStatus.RETRY
     except (DownloadError, MediaPreparationError) as error:
+        if analytics.platform_for(url) == "youtube" and youtube_retry.reason(error) in youtube_retry.TRANSIENT:
+            return PreviewStatus.RETRY
         retry = _temporary_download_error(error)
     else:
         info = inspection.info

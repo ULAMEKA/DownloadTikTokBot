@@ -9,6 +9,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models import VideoCache
+from utils.links import public_description, public_source_url
 from utils.telegram_api import LOCAL_BOT_API_URL
 
 
@@ -275,7 +276,7 @@ async def upsert_cached_video(
     file_ids = _normalized_file_ids(update)
     cached.file_id = file_ids[0] if file_ids else update.file_id
     cached.storage_message_id = update.storage_message_id
-    cached.description = update.description
-    cached.source_url = update.source_url
+    cached.description = public_description(update.description) or None
+    cached.source_url = public_source_url(update.source_url)
     cached.likes = update.likes
     cached.file_ids = _cache_file_ids_json(update)

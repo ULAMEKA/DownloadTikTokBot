@@ -13,7 +13,8 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, FSInputFile, Message, ReplyParameters
 
-from services import queue
+from utils.messages import DOWNLOAD_ERROR
+from services import queue, settings, telemetry
 
 # Only self-contained media containers. In particular, never open playlists.
 INPUT_OPTIONS = (
@@ -25,25 +26,22 @@ RECOGNITION_TIMEOUT = 300
 _pending_jobs: Counter[int] = Counter()
 
 
-def size_error() -> str:
-    if queue.LOCAL_BOT_API_URL:
-        return queue._source_size_limit_message()
-    return "❌ Файл слишком большой. В облачном режиме бот может скачать до 20 МБ."
-
-
 def too_large(size: int | None) -> bool:
-    limit = queue.MAX_SOURCE_VIDEO_BYTES if queue.LOCAL_BOT_API_URL else 20 * 1024 * 1024
+    limit = settings.source_limit() if queue.LOCAL_BOT_API_URL else 20 * 1024 * 1024
     return size is not None and size > limit
 
 
 async def _recognize(status: Message, source: Path, duration: float | None) -> None:
     if not duration or not math.isfinite(duration) or duration <= 0:
-        await status.edit_text("❌ Не удалось определить длительность аудио.")
+        await status.edit_text(DOWNLOAD_ERROR)
         return
     tracks = await asyncio.wait_for(
         queue._recognize_music_tracks(source, duration, input_options=INPUT_OPTIONS),
         timeout=RECOGNITION_TIMEOUT,
     )
+    telemetry.delivered("recognition")
+    if tracks:
+        telemetry.delivered("match")
     if tracks is None:
         await status.edit_text("❌ Не удалось распознать музыку. Попробуйте ещё раз.")
     elif not tracks:
@@ -72,23 +70,27 @@ async def _recognize(status: Message, source: Path, duration: float | None) -> N
 async def _process_file(bot: Bot, status: Message, source: Path, action: str) -> None:
     probe = await queue.run_media_work(queue._probe_media, source, INPUT_OPTIONS)
     if not (probe.has_video or probe.has_audio) or (action == "note" and not probe.has_video):
-        await status.edit_text("❌ Не удалось прочитать файл. Проверьте его формат.")
+        telemetry.fail("unsupported")
+        await status.edit_text(DOWNLOAD_ERROR)
         return
     if action != "note" and not probe.has_audio:
-        await status.edit_text("❌ В видео нет аудиодорожки.")
+        telemetry.fail("unsupported")
+        await status.edit_text(DOWNLOAD_ERROR)
         return
     if action == "music":
         await _recognize(status, source, probe.duration)
         return
 
     audio = action == "audio"
-    output = source.with_name("audio.mp3" if audio else "note.mp4")
+    voice = action == "voice"
+    output = source.with_name("voice.ogg" if voice else "audio.mp3" if audio else "note.mp4")
     await queue.run_media_work(
-        queue._convert_download, source, output, audio_only=audio,
+        queue._convert_download, source, output, audio_only=audio or voice, voice=voice,
         input_options=INPUT_OPTIONS, probe=probe,
     )
     if output.stat().st_size > queue.MAX_TELEGRAM_PART_BYTES:
-        await status.edit_text("❌ Файл слишком большой для отправки в Telegram.")
+        telemetry.fail("size")
+        await status.edit_text(DOWNLOAD_ERROR)
         return
 
     reply = None
@@ -100,10 +102,13 @@ async def _process_file(bot: Bot, status: Message, source: Path, action: str) ->
         reply_parameters=reply,
         **queue._upload_options(),
     )
-    if audio:
+    if voice:
+        await bot.send_voice(voice=FSInputFile(output), **options)
+    elif audio:
         await bot.send_audio(audio=FSInputFile(output), **options)
     else:
         await bot.send_video_note(video_note=FSInputFile(output), length=queue.VIDEO_NOTE_SIZE, **options)
+    telemetry.delivered("voice" if voice else "audio" if audio else "video", telemetry.file_size(output))
     try:
         await status.delete()
     except Exception:
@@ -112,7 +117,7 @@ async def _process_file(bot: Bot, status: Message, source: Path, action: str) ->
 
 async def process_media(bot: Bot, status: Message, file_id: str, action: str, *, user_id: int) -> None:
     """Process a Telegram attachment once, keeping only active work in memory."""
-    if _pending_jobs[user_id] >= queue.MAX_ACTIVE_DOWNLOADS_PER_USER:
+    if _pending_jobs[user_id] >= settings.get("jobs"):
         await status.edit_text(queue.QUEUE_LIMIT_MESSAGE)
         return
     if sum(_pending_jobs.values()) >= MAX_PENDING_JOBS:
@@ -121,27 +126,31 @@ async def process_media(bot: Bot, status: Message, file_id: str, action: str, *,
 
     _pending_jobs[user_id] += 1
     try:
-        async with queue.media_work_lock:
+        mode = {"music": "recognition", "audio": "audio", "note": "video_note", "voice": "voice"}[action]
+        async with queue.media_work_lock, telemetry.track("", "attachment", mode):
             with tempfile.TemporaryDirectory(dir=queue.VIDEO_DIR, prefix="attachment_") as folder:
                 source = Path(folder) / "source"
                 try:
                     remote = await bot.get_file(file_id, **queue._upload_options())
                     if not remote.file_path or too_large(remote.file_size):
-                        await status.edit_text(size_error())
+                        telemetry.fail("size")
+                        await status.edit_text(DOWNLOAD_ERROR)
                         return
                     await bot.download_file(remote.file_path, destination=source, timeout=300)
                 except TelegramBadRequest as error:
                     if "file is too big" not in error.message.lower():
                         raise
-                    await status.edit_text(size_error())
+                    telemetry.fail("size")
+                    await status.edit_text(DOWNLOAD_ERROR)
                     return
                 if too_large(source.stat().st_size):
-                    await status.edit_text(size_error())
+                    telemetry.fail("size")
+                    await status.edit_text(DOWNLOAD_ERROR)
                     return
                 await _process_file(bot, status, source, action)
     except Exception as error:
         logging.warning("Ошибка обработки вложения %s (%s)", action, type(error).__name__)
-        await status.edit_text("❌ Не удалось обработать файл. Попробуйте ещё раз.")
+        await status.edit_text(DOWNLOAD_ERROR)
     finally:
         _pending_jobs[user_id] -= 1
         if not _pending_jobs[user_id]:

@@ -10,7 +10,7 @@ from services.queue import _show_download_error
 
 
 class ErrorSourceLinkTests(unittest.IsolatedAsyncioTestCase):
-    async def test_error_caption_keeps_a_clickable_source_link(self):
+    async def test_error_caption_has_only_generic_text(self):
         class BotStub:
             caption_args = None
 
@@ -23,17 +23,12 @@ class ErrorSourceLinkTests(unittest.IsolatedAsyncioTestCase):
             "123",
             None,
             456,
-            "❌ Не удалось скачать видео.",
-            "https://www.tiktok.com/@author/video/123?share=1",
         )
 
         self.assertEqual(bot.caption_args["parse_mode"], ParseMode.HTML)
-        self.assertIn(
-            'href="https://www.tiktok.com/@author/video/123"',
-            bot.caption_args["caption"],
-        )
+        self.assertEqual(bot.caption_args["caption"], "Не удалось загрузить материал")
 
-    async def test_standalone_error_keeps_a_clickable_source_link(self):
+    async def test_standalone_error_has_only_generic_text(self):
         class BotStub:
             message_args = None
 
@@ -46,15 +41,10 @@ class ErrorSourceLinkTests(unittest.IsolatedAsyncioTestCase):
             "123",
             None,
             None,
-            "❌ Не удалось доставить видео.",
-            "https://www.instagram.com/reel/ABC/?utm_source=test",
         )
 
         self.assertEqual(bot.message_args["parse_mode"], ParseMode.HTML)
-        self.assertIn(
-            'href="https://www.instagram.com/reel/ABC/"',
-            bot.message_args["text"],
-        )
+        self.assertEqual(bot.message_args["text"], "Не удалось загрузить материал")
 
 
 class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
@@ -73,7 +63,7 @@ class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
             "h264-aac",
         )
 
-    async def test_oversized_video_message_offers_an_available_action(self):
+    async def test_oversized_video_uses_generic_error(self):
         source_url = "https://www.tiktok.com/@author/video/123"
         job = queue.QueueJob(20, "123", "456", "oversized", source_url, None, None, None, None)
         inspection = self._inspection(source_url)
@@ -95,11 +85,9 @@ class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
         ):
             await queue._process_video_job(AsyncMock(), job)
 
-        message = show_error.await_args.args[4]
-        self.assertNotIn("другое качество", message.lower())
-        self.assertIn("Видео больше 2 ГБ. Выберите ролик меньшего размера.", message)
+        show_error.assert_awaited_once()
 
-    async def test_split_failure_message_offers_an_available_action(self):
+    async def test_split_failure_uses_generic_error(self):
         source_url = "https://www.tiktok.com/@author/video/123"
         job = queue.QueueJob(21, "123", "456", "split", source_url, None, None, None, None)
         inspection = self._inspection(source_url)
@@ -145,11 +133,9 @@ class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await queue._process_video_job(AsyncMock(), job)
 
-        message = show_error.await_args.args[4]
-        self.assertNotIn("другое качество", message.lower())
-        self.assertIn("Попробуйте другое видео или повторите позже.", message)
+        show_error.assert_awaited_once()
 
-    async def test_no_fast_h264_error_keeps_source_link(self):
+    async def test_no_fast_h264_error_omits_source_link(self):
         source_url = "https://www.tiktok.com/@author/video/123"
         job = queue.QueueJob(1, "123", "456", "no-fast-h264", source_url, None, None, None, None)
         inspection = queue.MediaInspection(
@@ -188,10 +174,7 @@ class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
         ):
             await queue._process_video_job(bot, job)
 
-        self.assertTrue(
-            bot.message_args["text"].startswith("❌ Не удалось загрузить видео.\n\n")
-        )
-        self.assertIn('href="https://www.tiktok.com/@author/video/123"', bot.message_args["text"])
+        self.assertEqual(bot.message_args["text"], "Не удалось загрузить материал")
 
     async def test_inspection_failure_reports_video_download_failure(self):
         source_url = "https://www.tiktok.com/@author/video/123"
@@ -231,9 +214,7 @@ class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
             await queue._process_video_job(bot, job)
 
         gallery.assert_called_once()
-        self.assertTrue(
-            bot.message_args["text"].startswith("❌ Не удалось загрузить видео.\n\n")
-        )
+        self.assertEqual(bot.message_args["text"], "Не удалось загрузить материал")
 
     async def test_inspection_failure_uses_gallery_fallback(self):
         source_url = "https://www.tiktok.com/@author/video/123"
@@ -360,9 +341,7 @@ class QueueErrorMessageTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(QueueStopped):
                     await queue.process_queue(bot)
 
-        self.assertTrue(
-            bot.message_args["text"].startswith("❌ Не удалось загрузить видео.\n\n")
-        )
+        self.assertEqual(bot.message_args["text"], "Не удалось загрузить материал")
 
 
 if __name__ == "__main__":

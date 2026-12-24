@@ -131,6 +131,8 @@ class PostDeliveryTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(text=X_URL, chat=SimpleNamespace(id=42), answer=AsyncMock())
         await link.handle_video_link_private(message)
         markup = message.answer.await_args.kwargs["reply_markup"]
+        self.assertTrue(any(button.callback_data.startswith("download:voice:")
+                            for row in markup.inline_keyboard for button in row))
         callback = SimpleNamespace(
             data=markup.inline_keyboard[0][0].callback_data,
             from_user=SimpleNamespace(id=42),
@@ -196,5 +198,5 @@ class PostDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await queue._deliver_inline_post(bot, "inline-id", files, None, False, X_URL)
         edit = bot.edit_message_media.await_args.kwargs
         self.assertEqual(edit["media"].media, "photo-id")
-        self.assertEqual(edit["reply_markup"].inline_keyboard[0][0].url, X_URL)
+        self.assertEqual(edit["reply_markup"].inline_keyboard[0][0].url, "https://x.com/i/web/status/123")
         bot.delete_message.assert_awaited_once_with(chat_id="-1001", message_id=15)

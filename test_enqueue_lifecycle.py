@@ -214,7 +214,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(token, link_handler._pending)
                 callback.message.answer_animation.assert_not_awaited()
                 self.assertIn(
-                    "❌ Не удалось загрузить видео.",
+                    "Не удалось загрузить материал",
                     callback.message.answer.await_args.args[0],
                 )
                 link_handler._pending.clear()
@@ -262,7 +262,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         callback.message.answer_animation.assert_not_awaited()
         self.assertEqual(
             callback.message.answer.await_args.args[0],
-            "❌ Не удалось загрузить видео.",
+            "Не удалось загрузить материал",
         )
         self.assertFalse(queue._placeholder_ready_at)
 
@@ -288,7 +288,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         placeholder.delete.assert_awaited_once()
         self.assertNotIn(("-100", 17), queue._placeholder_ready_at)
-        self.assertIn("❌ Не удалось загрузить видео.", message.reply.await_args.args[0])
+        self.assertEqual("Не удалось загрузить материал", message.reply.await_args.args[0])
 
     async def test_group_placeholder_failure_renders_terminal_error_without_enqueue(self):
         """Fails if a pre-enqueue Telegram error escapes without a terminal group reply."""
@@ -310,7 +310,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await link_handler.handle_video_link_group(message, SimpleNamespace(), SimpleNamespace())
 
         enqueue.assert_not_awaited()
-        self.assertIn("❌ Не удалось загрузить видео.", message.reply.await_args.args[0])
+        self.assertEqual("Не удалось загрузить материал", message.reply.await_args.args[0])
 
     async def test_inline_commit_failure_cleans_deadline_and_renders_terminal_error(self):
         """Fails if an inline commit exception leaves its placeholder spinning forever."""
@@ -345,7 +345,7 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
             if bot.edit_message_caption.await_count
             else bot.edit_message_text.await_args.kwargs.get("text")
         )
-        self.assertIn("❌ Не удалось загрузить видео.", rendered)
+        self.assertEqual("Не удалось загрузить материал", rendered)
 
     async def test_inline_placeholder_network_error_is_terminal_and_never_enqueues(self):
         """Fails if preliminary inline media edit escapes the pre-enqueue lifecycle."""
@@ -382,8 +382,8 @@ class PreEnqueueFailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         enqueue.assert_not_awaited()
         self.assertNotIn("network-inline-id", queue._inline_placeholder_ready_at)
         self.assertEqual(
-            bot.edit_message_text.await_args.kwargs["text"].split("\n", 1)[0],
-            "❌ Не удалось загрузить видео.",
+            bot.edit_message_text.await_args.kwargs["text"],
+            "Не удалось загрузить материал",
         )
 
 

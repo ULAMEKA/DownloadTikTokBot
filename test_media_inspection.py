@@ -735,7 +735,7 @@ class InfoSnapshotWorkerFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         url_download.assert_not_called()
         gallery_download.assert_not_called()
-        self.assertEqual(show_error.await_args.args[4], "❌ Не удалось загрузить видео.")
+        show_error.assert_awaited_once()
 
     async def test_snapshot_permission_error_never_reextracts(self):
         """Fails if _load_info_snapshot swallows a local OSError as a restart miss."""
@@ -765,7 +765,7 @@ class InfoSnapshotWorkerFallbackTests(unittest.IsolatedAsyncioTestCase):
         snapshot_download.assert_not_called()
         url_download.assert_not_called()
         gallery_download.assert_not_called()
-        self.assertEqual(show_error.await_args.args[4], "❌ Не удалось загрузить видео.")
+        show_error.assert_awaited_once()
 
 
 class PrivateInspectionTests(unittest.IsolatedAsyncioTestCase):

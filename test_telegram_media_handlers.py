@@ -48,11 +48,11 @@ class AttachmentHandlerTests(unittest.IsolatedAsyncioTestCase):
         menu = self.bot.await_args.args[0]
         return [button.callback_data for row in menu.reply_markup.inline_keyboard for button in row]
 
-    async def test_video_offers_three_actions_and_downloads_only_after_selection(self):
-        for index, action in enumerate(("note", "music", "audio")):
+    async def test_video_offers_four_actions_and_downloads_only_after_selection(self):
+        for index, action in enumerate(("note", "music", "audio", "voice")):
             await self.dispatch(video=VIDEO)
             buttons = self.buttons()
-            self.assertEqual(len(buttons), 3)
+            self.assertEqual(len(buttons), 4)
             self.assertTrue(all(len(item.encode()) <= 64 and "clip" not in item for item in buttons))
             self.process.assert_not_awaited()
             await self.click(buttons[index])
@@ -67,10 +67,14 @@ class AttachmentHandlerTests(unittest.IsolatedAsyncioTestCase):
             (dict(document=dict(DOCUMENT, file_name="SONG.FLAC")), "doc"),
         ]:
             await self.dispatch(**fields)
-            self.assertEqual(self.process.await_args.args[2:], (file_id, "music"))
+            self.process.assert_not_awaited()
+            buttons = self.buttons()
+            self.assertEqual([item.split(":")[1] for item in buttons], ["music", "voice"])
+            await self.click(buttons[1])
+            self.assertEqual(self.process.await_args.args[2:], (file_id, "voice"))
             self.process.reset_mock()
         await self.dispatch(document=dict(DOCUMENT, mime_type="video/mp4"))
-        self.assertEqual(len(self.buttons()), 3)
+        self.assertEqual(len(self.buttons()), 4)
         self.process.assert_not_awaited()
 
     async def test_only_exact_bot_mention_triggers_group_reply_in_same_topic(self):
@@ -131,5 +135,5 @@ class AttachmentHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_cloud_limit_rejected_before_download(self):
         with patch("services.queue.LOCAL_BOT_API_URL", ""):
             await self.dispatch(audio=dict(AUDIO, file_size=25_000_000))
-        self.assertIn("20 МБ", self.bot.await_args.args[0].text)
+        self.assertEqual("Не удалось загрузить материал", self.bot.await_args.args[0].text)
         self.process.assert_not_awaited()

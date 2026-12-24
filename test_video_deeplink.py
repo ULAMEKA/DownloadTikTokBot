@@ -108,7 +108,7 @@ class VideoDeepLinkTests(unittest.IsolatedAsyncioTestCase):
             )
 
         invalidate.assert_awaited_once()
-        self.assertIn("недоступно", message.answer.await_args.args[0])
+        self.assertEqual("Не удалось загрузить материал", message.answer.await_args.args[0])
 
 
 if __name__ == "__main__":

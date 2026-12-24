@@ -1126,10 +1126,7 @@ class SourceDeliveryFailureTests(unittest.IsolatedAsyncioTestCase):
         result.finish.assert_not_awaited()
         result.discard.assert_awaited_once_with(1)
         result.show_error.assert_awaited_once()
-        self.assertEqual(
-            result.show_error.await_args.args[4],
-            "❌ Не удалось доставить видео. Возможно, оно слишком большое.",
-        )
+        self.assertEqual(len(result.show_error.await_args.args), 4)
 
 
 class VideoJobFinalizationTests(unittest.IsolatedAsyncioTestCase):

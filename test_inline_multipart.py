@@ -217,7 +217,7 @@ class InlineMultipartWorkerTests(unittest.IsolatedAsyncioTestCase):
         finish.assert_not_awaited()
         bot.edit_message_text.assert_not_awaited()
         show_error.assert_awaited_once()
-        self.assertEqual(show_error.await_args.args[4], "❌ Не удалось загрузить видео.")
+        show_error.assert_awaited_once()
         remove.assert_called_once_with(job.filename)
         bot.delete_message.assert_awaited_once_with(
             chat_id="-100storage",
@@ -283,7 +283,7 @@ class InlineMultipartWorkerTests(unittest.IsolatedAsyncioTestCase):
         finish.assert_awaited_once()
         bot.edit_message_text.assert_not_awaited()
         show_error.assert_awaited_once()
-        self.assertEqual(show_error.await_args.args[4], "❌ Не удалось загрузить видео.")
+        show_error.assert_awaited_once()
         remove.assert_called_once_with(job.filename)
 
 

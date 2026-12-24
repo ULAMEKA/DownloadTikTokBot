@@ -278,12 +278,13 @@ class ConvertedDownloadTests(unittest.IsolatedAsyncioTestCase):
                     uploads = []
 
                     async def probe_upload(**kwargs):
-                        upload = kwargs.get("video_note") or kwargs["audio"]
+                        upload = kwargs.get("video_note") or kwargs.get("voice") or kwargs["audio"]
                         uploads.append(await asyncio.to_thread(queue._probe_media, Path(upload.path)))
 
                     bot = SimpleNamespace(
                         send_video_note=AsyncMock(side_effect=probe_upload),
                         send_audio=AsyncMock(side_effect=probe_upload),
+                        send_voice=AsyncMock(side_effect=probe_upload),
                         delete_message=AsyncMock(),
                     )
                     job = queue.QueueJob(
@@ -309,6 +310,11 @@ class ConvertedDownloadTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((probe.width, probe.height), (384, 384))
                         self.assertEqual((probe.video_codec, probe.audio_codec), ("h264", "aac"))
                         self.assertAlmostEqual(probe.duration, 60, places=1)
+                    elif mode == queue.VOICE_MODE:
+                        bot.send_voice.assert_awaited_once()
+                        self.assertFalse(probe.has_video)
+                        self.assertEqual(probe.audio_codec, "opus")
+                        self.assertAlmostEqual(probe.duration, 61, places=1)
                     else:
                         bot.send_video_note.assert_not_awaited()
                         bot.send_audio.assert_awaited_once()

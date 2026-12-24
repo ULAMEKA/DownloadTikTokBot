@@ -4,6 +4,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from utils.messages import DOWNLOAD_ERROR
+from services import settings, analytics
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, ParseMode
 from aiogram.fsm.context import FSMContext
@@ -13,15 +15,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from caption import source_link
 from db.models import DownloadQueue, MusicRequest
-from promo import AD_PLACEHOLDER_ANIMATION, AD_PLACEHOLDER_ANIMATION_FILE_ID, loading_placeholder_caption
+from services import music_context
+from promo import AD_PLACEHOLDER_ANIMATION, AD_PLACEHOLDER_ANIMATION_FILE_ID, loading_placeholder_caption, campaign_caption, campaign_markup, select_campaign, count_campaign_impression, release_campaign
 from services.queue import (
     AUDIO_ONLY_MODE,
     CONVERTED_DOWNLOAD_MODES,
     QUEUE_LIMIT_MESSAGE,
     MUSIC_JOB_PREFIX,
     MUSIC_PAGE_PREFIX,
-    VIDEO_NOTE_MAX_SECONDS,
     VIDEO_NOTE_MODE,
+    VOICE_MODE,
     enqueue_download,
     hold_placeholder,
     inspect_media,
@@ -157,6 +160,7 @@ async def _start_pending_download(
     callback_answered: bool,
 ) -> None:
     placeholder = None
+    campaign = select_campaign()
     queue_item = DownloadQueue(
         chat_id=str(callback.from_user.id),
         filename=str(uuid.uuid4()),
@@ -171,15 +175,31 @@ async def _start_pending_download(
                 queue_item.filename,
             )
         if callback.message:
-            placeholder = await callback.message.answer_animation(
-                animation=AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION),
-                caption=loading_placeholder_caption(),
-                parse_mode=ParseMode.HTML,
-            )
+            media_type = (campaign or {}).get("media_type") or "animation"
+            media = (campaign or {}).get("media_id") or AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION)
+            try:
+                placeholder = await getattr(callback.message, "answer_" + media_type)(
+                    **{media_type: media}, caption=campaign_caption(campaign), parse_mode=ParseMode.HTML,
+                    reply_markup=campaign_markup(campaign),
+                )
+            except Exception:
+                if not campaign:
+                    raise
+                logging.exception("Рекламный файл недоступен, использую стандартную заглушку")
+                release_campaign(campaign)
+                campaign = None
+                placeholder = await callback.message.answer_animation(
+                    animation=AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION),
+                    caption=loading_placeholder_caption(), parse_mode=ParseMode.HTML,
+                )
+            count_campaign_impression(campaign)
             queue_item.reply_to_message_id = -placeholder.message_id
             hold_placeholder(str(callback.from_user.id), placeholder.message_id)
+        if not callback.message:
+            release_campaign(campaign)
         enqueued = await enqueue_download(session, queue_item, str(callback.from_user.id))
     except Exception as error:
+        release_campaign(campaign)
         logging.exception("Не удалось поставить private-загрузку в очередь: %s", error)
         if placeholder:
             release_placeholder(str(callback.from_user.id), placeholder.message_id)
@@ -190,7 +210,7 @@ async def _start_pending_download(
         _store_pending(token, pending)
         await _render_private_enqueue_error(
             callback,
-            "❌ Не удалось загрузить видео.",
+            DOWNLOAD_ERROR,
             callback_answered=callback_answered,
         )
         return
@@ -216,8 +236,9 @@ async def _start_pending_download(
     position = await video_queue_position(session, queue_item.id)
     if placeholder:
         await placeholder.edit_caption(
-            caption=loading_placeholder_caption(position),
+            caption=campaign_caption(campaign, position),
             parse_mode=ParseMode.HTML,
+            reply_markup=campaign_markup(campaign),
         )
     if not callback_answered:
         await callback.answer()
@@ -227,7 +248,7 @@ async def _start_pending_download(
 async def handle_video_link_private(message: Message):
     url = await _video_url_from_text(message.text or "")
     if url is None or not is_downloadable_video_url(url):
-        await message.answer("Пришли ссылку на отдельную публикацию или ролик.")
+        await message.answer(DOWNLOAD_ERROR)
         return
 
     token = uuid.uuid4().hex
@@ -256,7 +277,7 @@ async def handle_video_link_private(message: Message):
             )],
             [
                 InlineKeyboardButton(
-                    text=f"🔘 Кружок (до {VIDEO_NOTE_MAX_SECONDS} с)",
+                    text=f"🔘 Кружок (до {settings.get('note')} с)",
                     callback_data=f"download:{VIDEO_NOTE_MODE}:{token}",
                 ),
                 InlineKeyboardButton(
@@ -265,9 +286,13 @@ async def handle_video_link_private(message: Message):
                 ),
             ],
             [InlineKeyboardButton(
+                text="🎙 Отправить как голосовое",
+                callback_data=f"download:{VOICE_MODE}:{token}",
+            )],
+            *([[InlineKeyboardButton(
                 text="🎵 Распознать музыку",
                 callback_data=f"{MUSIC_JOB_PREFIX}{token}",
-            )],
+            )]] if settings.get("music") else []),
         ]),
     )
 
@@ -292,6 +317,9 @@ async def handle_download_option(callback: CallbackQuery, session: AsyncSession,
         return
     if callback.from_user.id != pending.user_id:
         await callback.answer("Эта кнопка предназначена другому пользователю.", show_alert=True)
+        return
+    if reason := settings.blocked(analytics.platform_for(pending.url)):
+        await callback.answer(reason, show_alert=True)
         return
     pending = _take_pending(token)
     if pending is None:
@@ -336,7 +364,7 @@ async def handle_download_option(callback: CallbackQuery, session: AsyncSession,
             _store_pending(token, pending)
             await _render_private_enqueue_error(
                 callback,
-                "❌ Не удалось загрузить видео.",
+                DOWNLOAD_ERROR,
                 callback_answered=True,
             )
             return
@@ -370,6 +398,9 @@ async def handle_music_recognition(
         ):
             await callback.answer("Кнопка устарела.", show_alert=True)
             return
+        if reason := settings.blocked(analytics.platform_for(pending.url), inline=bool(callback.inline_message_id), music=True):
+            await callback.answer(reason, show_alert=True)
+            return
         pending = _take_pending(token)
         if pending is None:
             await callback.answer("Ссылка уже обрабатывается.")
@@ -382,14 +413,23 @@ async def handle_music_recognition(
             tiktok_link=pending.url,
             state="ready",
         )
-        session.add(request)
+        session.add(music_context.prepare_button(request))
         try:
             await session.commit()
         except Exception:
+            music_context.remove(token)
             await session.rollback()
             _store_pending(token, pending)
             await callback.answer("Не удалось запустить распознавание.", show_alert=True)
             return
+    cached_context = None
+    if not request.user_id and request.state in ("done", "ready"):
+        cached_context = music_context.get(token)
+        if cached_context is None:
+            await callback.answer("Кнопка устарела.", show_alert=True)
+            return
+        request = cached_context
+
     if str(callback.from_user.id) != request.user_id:
         await callback.answer("Эта кнопка предназначена другому пользователю.", show_alert=True)
         return
@@ -413,10 +453,16 @@ async def handle_music_recognition(
         await callback.answer("🎵 Распознавание уже в очереди.")
         return
 
+    if reason := settings.blocked(analytics.platform_for(request.tiktok_link), inline=bool(callback.inline_message_id), music=True):
+        await callback.answer(reason, show_alert=True)
+        return
+
     updated = await session.execute(
         update(MusicRequest)
         .where(MusicRequest.token == token, MusicRequest.state == "ready")
-        .values(state="queued")
+        .values(state="queued", user_id=request.user_id, chat_id=request.chat_id,
+                format_id=request.format_id, status_message_id=request.status_message_id,
+                inline_message_id=request.inline_message_id)
     )
     if updated.rowcount != 1:
         await callback.answer("Распознавание уже запускается.")
@@ -430,12 +476,7 @@ async def handle_music_recognition(
         inline_message_id=f"{MUSIC_JOB_PREFIX}{token}",
     )
     if not await enqueue_download(session, queue_item, request.user_id):
-        await session.execute(
-            update(MusicRequest)
-            .where(MusicRequest.token == token)
-            .values(state="ready")
-        )
-        await session.commit()
+        await session.rollback()
         await callback.answer(QUEUE_LIMIT_MESSAGE, show_alert=True)
         return
 
@@ -464,6 +505,8 @@ async def handle_music_page(
         return
 
     request = await session.get(MusicRequest, token)
+    if request is not None and not request.user_id:
+        request = music_context.get(token)
     if (
         request is None
         or request.state != "done"
@@ -500,13 +543,27 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
         return
 
     placeholder = None
+    campaign = select_campaign()
     user_id = str(message.from_user.id if message.from_user else message.chat.id)
     try:
-        placeholder = await message.reply_animation(
-            animation=AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION),
-            caption=loading_placeholder_caption(),
-            parse_mode=ParseMode.HTML,
-        )
+        media_type = (campaign or {}).get("media_type") or "animation"
+        media = (campaign or {}).get("media_id") or AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION)
+        try:
+            placeholder = await getattr(message, "reply_" + media_type)(
+                **{media_type: media}, caption=campaign_caption(campaign), parse_mode=ParseMode.HTML,
+                reply_markup=campaign_markup(campaign),
+            )
+        except Exception:
+            if not campaign:
+                raise
+            logging.exception("Рекламный файл недоступен, использую стандартную заглушку")
+            release_campaign(campaign)
+            campaign = None
+            placeholder = await message.reply_animation(
+                animation=AD_PLACEHOLDER_ANIMATION_FILE_ID or FSInputFile(AD_PLACEHOLDER_ANIMATION),
+                caption=loading_placeholder_caption(), parse_mode=ParseMode.HTML,
+            )
+        count_campaign_impression(campaign)
         queue_item = DownloadQueue(
             chat_id=str(message.chat.id),
             filename=str(uuid.uuid4()),
@@ -516,6 +573,7 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
         hold_placeholder(str(message.chat.id), placeholder.message_id)
         enqueued = await enqueue_download(session, queue_item, user_id)
     except Exception as error:
+        release_campaign(campaign)
         logging.exception("Не удалось поставить group-загрузку в очередь: %s", error)
         if placeholder is not None:
             release_placeholder(str(message.chat.id), placeholder.message_id)
@@ -523,7 +581,7 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
                 await placeholder.delete()
             except Exception:
                 logging.exception("Не удалось удалить group placeholder после ошибки enqueue")
-        await message.reply("❌ Не удалось загрузить видео.")
+        await message.reply(DOWNLOAD_ERROR)
         return
     if not enqueued:
         release_placeholder(str(message.chat.id), placeholder.message_id)
@@ -535,8 +593,9 @@ async def handle_video_link_group(message: Message, session: AsyncSession, bot: 
         return
     position = await video_queue_position(session, queue_item.id)
     await placeholder.edit_caption(
-        caption=loading_placeholder_caption(position),
+        caption=campaign_caption(campaign, position),
         parse_mode=ParseMode.HTML,
+        reply_markup=campaign_markup(campaign),
     )
 
 

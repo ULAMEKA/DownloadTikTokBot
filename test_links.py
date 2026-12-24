@@ -59,6 +59,24 @@ class LinkCleanupTests(unittest.TestCase):
     def test_cache_media_id_rejects_unrelated_supported_urls(self):
         self.assertIsNone(cache_media_id("https://www.tiktok.com/@creator/live"))
 
+    def test_removed_services(self):
+        from utils.links import is_downloadable_video_url, public_source_url, is_partial_video_url
+        for host, path in (
+            ("facebook.com", "watch?v=123"), ("www.facebook.com", "photo.php?fbid=123"),
+            ("fb.watch", "abc"), ("reddit.com", "r/videos/comments/abc123/title/"),
+            ("old.reddit.com", "gallery/abc"), ("i.redd.it", "abc.jpg"),
+            ("v.redd.it", "abc"), ("redd.it", "abc"), ("vimeo.com", "123"),
+            ("player.vimeo.com", "video/123"),
+        ):
+            with self.subTest(host=host):
+                url = f"https://{host}/{path}"
+                self.assertIsNone(find_video_url(url))
+                self.assertFalse(is_downloadable_video_url(url))
+                self.assertFalse(is_partial_video_url(f"https://{host}/"))
+                self.assertFalse(uses_post_downloader(url))
+                self.assertIsNone(public_source_url(url))
+                self.assertEqual(find_video_url(url + " https://youtu.be/abcdefghijk"), "https://youtu.be/abcdefghijk")
+
     def test_supported_post_links(self):
         examples = (
             ("https://X.com/user/status/123?s=20", "https://x.com/user/status/123"),
@@ -66,12 +84,9 @@ class LinkCleanupTests(unittest.TestCase):
             ("https://threads.net/@user/post/ABC_123?xmt=abc", "https://www.threads.com/@user/post/ABC_123"),
             ("youtube.com/watch?v=dQw4w9WgXcQ&list=PL123", "https://youtube.com/watch?v=dQw4w9WgXcQ"),
             ("https://youtu.be/dQw4w9WgXcQ?t=12", "https://youtu.be/dQw4w9WgXcQ"),
-            ("https://facebook.com/photo.php?fbid=123&id=456", "https://facebook.com/photo.php?fbid=123"),
-            ("https://reddit.com/r/videos/comments/abc123/title/", "https://reddit.com/r/videos/comments/abc123/title/"),
             ("https://vkvideo.ru/video-42_123", "https://vkvideo.ru/video-42_123"),
             ("https://pinterest.com/pin/123456/", "https://pinterest.com/pin/123456/"),
             ("https://bsky.app/profile/a.example/post/abc123", "https://bsky.app/profile/a.example/post/abc123"),
-            ("https://vimeo.com/123/example", "https://vimeo.com/123/example"),
             ("https://soundcloud.com/artist/track", "https://soundcloud.com/artist/track"),
             ("https://instagram.com/p/ABC_123", "https://instagram.com/p/ABC_123"),
             ("https://tiktok.com/@author/photo/123", "https://tiktok.com/@author/photo/123"),

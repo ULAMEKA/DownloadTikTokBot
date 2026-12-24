@@ -5,13 +5,14 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
+from utils.messages import DOWNLOAD_ERROR
+from services import settings
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, MessageEntityType
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 
 from services.post_media import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
-from services.queue import VIDEO_NOTE_MAX_SECONDS
-from services.telegram_media import process_media, size_error, too_large
+from services.telegram_media import process_media, too_large
 
 router = Router(name="telegram_media")
 MENU_TTL_SECONDS = 600
@@ -20,6 +21,7 @@ ACTIONS = {
     "note": ("⭕ Сделать кружок", "Готовлю кружок…"),
     "music": ("🎵 Распознать музыку", "Распознаю музыку…"),
     "audio": ("🎧 Извлечь MP3", "Извлекаю аудиодорожку…"),
+    "voice": ("🎙 Отправить как голосовое", "Готовлю голосовое…"),
 }
 
 
@@ -30,6 +32,7 @@ class PendingMenu:
     message_id: int
     file_id: str
     expiry: asyncio.TimerHandle
+    actions: tuple[str, ...]
 
 
 _menus: dict[str, PendingMenu] = {}
@@ -83,27 +86,32 @@ async def _requested_media(message: Message, bot: Bot):
 async def handle_attachment(message: Message, bot: Bot, attachment, is_video: bool, source_id: int):
     reply = ReplyParameters(message_id=source_id, allow_sending_without_reply=True)
     if too_large(attachment.file_size):
-        await message.answer(size_error(), reply_parameters=reply)
+        await message.answer(DOWNLOAD_ERROR, reply_parameters=reply)
         return
-    if not is_video:
+    private = message.chat.type == ChatType.PRIVATE
+    if not is_video and not private:
         status = await message.answer(ACTIONS["music"][1], reply_parameters=reply)
         await process_media(bot, status, attachment.file_id, "music", user_id=message.from_user.id)
         return
 
     token = secrets.token_hex(12)
+    actions = tuple(action for action in ACTIONS
+                    if (is_video or action in ("music", "voice"))
+                    and (private or action != "voice")
+                    and (action != "music" or settings.get("music")))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=label, callback_data=f"attachment:{action}:{token}")]
-        for action, (label, _) in ACTIONS.items()
+        [InlineKeyboardButton(text=ACTIONS[action][0], callback_data=f"attachment:{action}:{token}")]
+        for action in actions
     ])
     menu = await message.answer(
-        f"Что сделать с видео?\nКружок — первые {VIDEO_NOTE_MAX_SECONDS} секунд.",
+        f"Что сделать с видео?\nКружок — первые {settings.get('note')} секунд." if is_video else "Что сделать с аудио?",
         reply_markup=keyboard, reply_parameters=reply,
     )
     if len(_menus) >= MAX_MENUS:
         _menus.pop(next(iter(_menus))).expiry.cancel()
     expiry = asyncio.get_running_loop().call_later(MENU_TTL_SECONDS, _menus.pop, token, None)
     _menus[token] = PendingMenu(
-        message.from_user.id, message.chat.id, menu.message_id, attachment.file_id, expiry,
+        message.from_user.id, message.chat.id, menu.message_id, attachment.file_id, expiry, actions,
     )
 
 
@@ -113,7 +121,7 @@ async def handle_attachment_action(callback: CallbackQuery, bot: Bot):
     menu = _menus.get(token)
     status = callback.message
     if (
-        menu is None or action not in ACTIONS or not isinstance(status, Message)
+        menu is None or action not in menu.actions or not isinstance(status, Message)
         or menu.chat_id != status.chat.id or menu.message_id != status.message_id
     ):
         await callback.answer("Меню устарело. Отправьте файл ещё раз.", show_alert=True)

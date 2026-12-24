@@ -8,6 +8,8 @@ from aiogram.filters import CommandStart
 from aiogram.types import Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from utils.messages import DOWNLOAD_ERROR
+from services import settings, analytics, telemetry
 from caption import source_link
 from db.models import MusicRequest
 from services.media_cache import (
@@ -28,6 +30,36 @@ from services.queue import (
 
 commands_router = Router()
 
+WELCOME_MESSAGE = """👋 <b>Привет! Я @dwlttbot</b>
+
+Помогу скачать видео, фото, аудио и публикации из социальных сетей. Просто отправь мне ссылку!
+
+🌐 <b>Поддерживаемые сервисы</b>
+
+• TikTok
+• Instagram
+• YouTube и Shorts
+• X (Twitter)
+• Threads
+• VK Видео
+• Pinterest
+• Bluesky
+• SoundCloud
+
+🛠 <b>Что ещё я умею</b>
+
+• Превращать видео в кружки
+• Извлекать аудио из видео
+• Превращать аудио и видео в голосовые сообщения
+• Распознавать музыку
+• Отправлять материалы без описания или под спойлером
+
+💬 <b>Работаю прямо в любом чате</b>
+
+Введи <code>@dwlttbot</code> и вставь ссылку через пробел — я предложу варианты отправки.
+
+<b>Отправь ссылку или файл, чтобы начать 👇</b>"""
+
 
 @commands_router.message(CommandStart())
 async def start_handler(
@@ -41,12 +73,7 @@ async def start_handler(
     if payload.startswith(VIDEO_START_PREFIX):
         await _start_video_deep_link(message, session, payload)
         return
-    await message.answer(
-        "Пришли ссылку на публикацию или ролик из TikTok, Instagram, X, Threads, YouTube или другой поддерживаемой площадки.\n\n"
-        "Можешь отправить видео — сделаю кружок, распознаю музыку или извлеку MP3. "
-        "Если пришлёшь аудиофайл, сразу попробую определить трек.\n\n"
-        "В группе упомяни меня в ответе на видео или аудио."
-    )
+    await message.answer(WELCOME_MESSAGE, parse_mode=ParseMode.HTML)
 
 
 def _video_identity_from_payload(payload: str) -> MediaIdentity | None:
@@ -95,6 +122,9 @@ async def _start_video_deep_link(
         await message.answer("Эта ссылка недействительна или устарела.")
         return
 
+    if reason := settings.blocked(identity.provider.value):
+        await message.answer(reason)
+        return
     fallback_url = _video_identity_fallback_url(identity)
     try:
         cached = await find_cached_video_by_identity(
@@ -105,11 +135,11 @@ async def _start_video_deep_link(
     except Exception:
         await session.rollback()
         logging.exception("Video share cache lookup failed: %s", payload)
-        await message.answer("Видео больше недоступно.")
+        await message.answer(DOWNLOAD_ERROR)
         return
     if cached is None:
         await session.rollback()
-        await message.answer("Видео больше недоступно.")
+        await message.answer(DOWNLOAD_ERROR)
         return
 
     await session.rollback()
@@ -120,15 +150,17 @@ async def _start_video_deep_link(
             chat_id=str(message.chat.id),
             fallback_source_url=fallback_url,
         )
+        async with telemetry.track(fallback_url, "command", "video"):
+            telemetry.delivered("video", cached=True)
     except TelegramBadRequest as error:
         if is_invalid_cached_file_id_error(error):
             await invalidate_cached_video(session, cached.cache_key)
         else:
             logging.warning("Video share delivery failed: %s", error)
-        await message.answer("Видео больше недоступно.")
+        await message.answer(DOWNLOAD_ERROR)
     except Exception:
         logging.exception("Video share delivery failed: %s", payload)
-        await message.answer("Видео больше недоступно.")
+        await message.answer(DOWNLOAD_ERROR)
 
 
 async def _start_music_deep_link(
@@ -150,6 +182,7 @@ async def _start_music_deep_link(
     if (
         request is None
         or request.state != "ready"
+        or (request.format_id or "").startswith("music-retry:")
         or request.user_id
         or request.chat_id
         or request.status_message_id is not None
@@ -158,6 +191,9 @@ async def _start_music_deep_link(
         await message.answer("Эта ссылка уже использована или устарела.")
         return
 
+    if reason := settings.blocked(analytics.platform_for(request.tiktok_link), music=True):
+        await message.answer(reason)
+        return
     status = await message.answer(
         f"🎵 Идёт распознавание…\n\n{source_link(request.tiktok_link)}",
         parse_mode=ParseMode.HTML,

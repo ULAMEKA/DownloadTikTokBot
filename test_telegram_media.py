@@ -37,7 +37,7 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         self.bot = SimpleNamespace(
             get_file=AsyncMock(return_value=SimpleNamespace(file_path="telegram-id", file_size=100)),
             download_file=AsyncMock(side_effect=download),
-            send_audio=AsyncMock(), send_video_note=AsyncMock(),
+            send_audio=AsyncMock(), send_video_note=AsyncMock(), send_voice=AsyncMock(),
         )
 
     def tearDown(self):
@@ -76,6 +76,25 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         for dependency in (session, storage, lookup, save):
             dependency.assert_not_called()
 
+    async def test_voice_from_video_and_audio_only(self):
+        await self.make_video()
+        outputs = []
+
+        async def inspect(**options):
+            path = Path(options["voice"].path)
+            self.assertEqual(path.suffix, ".ogg")
+            self.assertEqual(options["reply_parameters"].message_id, 23)
+            outputs.append(await asyncio.to_thread(queue._probe_media, path))
+
+        self.bot.send_voice.side_effect = inspect
+        await self.process("voice")
+        audio = self.root / "source.mp3"
+        await asyncio.to_thread(queue._convert_download, self.source, audio, audio_only=True)
+        self.source = audio
+        await self.process("voice")
+        self.assertEqual([(p.has_video, p.audio_codec) for p in outputs], [(False, "opus")] * 2)
+        self.bot.send_audio.assert_not_awaited()
+
     async def test_music_uses_real_audio_chunks_without_database(self):
         await self.make_video()
         async def recognize(filename):
@@ -110,9 +129,9 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         await self.make_video(audio=False)
         await self.process("note")
         self.bot.send_video_note.assert_awaited_once()
-        for action in ("music", "audio"):
+        for action in ("music", "audio", "voice"):
             await self.process(action)
-            self.assertIn("аудиодорож", self.status.edit_text.await_args.args[0])
+            self.assertEqual("Не удалось загрузить материал", self.status.edit_text.await_args.args[0])
         self.bot.send_audio.assert_not_awaited()
 
     async def test_invalid_document_and_playlist_cannot_supply_external_tracks(self):
@@ -125,7 +144,7 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
                 destination.write_bytes(data)
             self.bot.download_file.side_effect = download
             await self.process("audio")
-            self.assertIn("формат", self.status.edit_text.await_args.args[0])
+            self.assertEqual("Не удалось загрузить материал", self.status.edit_text.await_args.args[0])
         self.bot.send_audio.assert_not_awaited()
 
     async def test_long_results_and_no_match_are_not_service_errors(self):
@@ -143,7 +162,7 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         await self.make_video()
         with patch.object(queue, "MAX_TELEGRAM_PART_BYTES", 1):
             await self.process("audio")
-            self.assertIn("слишком большой", self.status.edit_text.await_args.args[0])
+            self.assertEqual("Не удалось загрузить материал", self.status.edit_text.await_args.args[0])
             self.bot.send_audio.assert_not_awaited()
         self.bot.send_audio.side_effect = OSError("send failed")
         with self.assertLogs(level="WARNING"):
@@ -151,7 +170,7 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(self.work.iterdir()), [])
             with patch.object(queue, "_convert_download", side_effect=TimeoutError):
                 await self.process("audio")
-        self.assertIn("❌", self.status.edit_text.await_args.args[0])
+        self.assertEqual("Не удалось загрузить материал", self.status.edit_text.await_args.args[0])
 
     async def test_interrupted_download_cleans_partial_file_and_releases_worker(self):
         async def cancel(*args, destination, **kwargs):

@@ -5,7 +5,7 @@ routers/inline_router.py (мгновенная отдача из кеша) ст�
 одинаково и не теряли ссылку на оригинал.
 """
 
-from urllib.parse import urlsplit, urlunsplit
+from utils.links import public_description, public_source_url
 
 from aiogram import html
 
@@ -14,19 +14,13 @@ from aiogram import html
 CAPTION_LIMIT = 1024
 
 
-def normalize_url(url: str) -> str:
-    """Гарантирует схему — иначе URL-кнопка/ссылка невалидны для Telegram."""
-    url = url.strip()
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
-    parts = urlsplit(url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-
-
 def source_link(url: str, likes: int | None = None) -> str:
     """HTML-ссылка на источник с числом лайков, если оно известно."""
+    public = public_source_url(url)
+    if not public:
+        return ""
     likes_tail = f" | ❤️ {_format_count(likes)}" if likes is not None else ""
-    return f'🔗 <a href="{html.quote(normalize_url(url))}">Source</a>{likes_tail}'
+    return f'🔗 <a href="{html.quote(public)}">Source</a>{likes_tail}'
 
 
 def _format_count(value: int) -> str:
@@ -56,7 +50,7 @@ def build_caption(
         else ""
     )
 
-    desc = (description or "").strip()
+    desc = public_description(description)
     description_block = ""
     if desc:
         # Бюджет под описание: лимит минус хвост и запас. Режем по сырому

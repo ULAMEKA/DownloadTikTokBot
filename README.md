@@ -18,7 +18,8 @@ Telegram-бот на `aiogram` для загрузки видео из TikTok и
   собираются в MP4 с исходным треком, если он доступен.
 - Работает в личных сообщениях, группах и inline-режиме.
 - В личке отправьте видео и выберите кружок (первые 60 секунд), распознавание
-  музыки или извлечение MP3. Для аудиофайлов распознавание запускается сразу.
+  музыки, извлечение MP3 или голосовое сообщение. Для аудиофайлов доступны
+  распознавание музыки и голосовое. Длительность голосового не ограничена минутой.
   Видео и аудио можно также отправить как документы.
 - В группе ответьте на видео или аудио сообщением с `@dwlttbot` или укажите
   бота в подписи к файлу. Меню доступно автору запроса 10 минут, до первого
@@ -158,9 +159,19 @@ TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
   и «Только звук · MP3».
 
 Поддерживаются отдельные публикации TikTok, Instagram, X (Twitter), Threads,
-YouTube, Facebook, Reddit, VK Видео, Pinterest, Bluesky, Vimeo и треки
+YouTube, VK Видео, Pinterest, Bluesky и треки
 SoundCloud. В зависимости от публикации бот извлекает ролики, фото, GIF,
 аудио, доступные файлы и текст постов X и Threads.
+
+Для YouTube и Shorts бот выполняет одну операцию за раз на процесс. При временной
+ошибке загрузки бот делает до четырёх попыток без авторизации, затем до четырёх
+с первым доступным файлом cookies (`youtube.cookies.txt` в `MEDIA_COOKIES_DIR`).
+Без файла бот останавливается после четвёртой попытки. Паузы внутри каждой
+серии составляют 1, 2 и 4 секунды, между сериями — 8 секунд. Inline-проверка
+выполняется один раз без cookies.
+Если загрузчик занят, inline-проверка предлагает попробовать позже. В разделе
+«Ошибки» админ-панели повторы и успешные загрузки после повтора учитываются
+отдельно от итоговых ошибок. Ссылки и тексты исключений в статистику не попадают.
 
 Для YouTube установите зависимости из `requirements.txt` и добавьте
 Deno или совместимую версию Node.js в `PATH`.
@@ -173,7 +184,17 @@ Deno или совместимую версию Node.js в `PATH`.
   музыки не запускаются.
 - Для обычных TikTok-роликов и Reels нужен совместимый H.264/AAC источник.
 - Из публикации извлекается до 20 вложений. В inline-режиме бот показывает
-  первое доступное вложение и добавляет ссылку на публикацию для альбомов.
+  первое доступное вложение. Ссылку на альбом бот добавляет только после проверки.
+- **Голосовые по ссылке.** В личке выберите «Отправить как голосовое». В inline
+  при наличии звука и канала хранения выберите тот же пункт. После подготовки
+  нажмите «Отправить голосовое» и выберите готовую запись в текущем чате.
+  Карточка подготовки остаётся в чате. Запись доступна только инициатору 10 минут
+  или до перезапуска. Временное сообщение в канале хранения бот пытается удалить
+  сразу после получения Telegram file_id.
+- **Приватность источника.** В подписи, кнопки и текстовые описания попадают
+  проверенные адреса публикаций без параметров шаринга. Если короткую ссылку
+  нельзя развернуть в прямую, она остаётся только для загрузки. Бот не меняет
+  исходное сообщение пользователя, авторство публикации и содержимое видео.
 - Доступ к публикации зависит от площадки. Некоторые ссылки требуют
   настроенных cookie или открытого доступа.
 - Кнопки выбора в личном чате действуют 10 минут и сбрасываются при перезапуске.
@@ -217,6 +238,38 @@ Deno или совместимую версию Node.js в `PATH`.
 файлов и `bot.log`. Автоматизированные тесты имеют имена `test_*.py`; `test.py`
 — ручной скрипт для проверки одной загрузки.
 
+### Панель управления
+
+Команда `/admin` работает в личном чате. Только владелец с Telegram ID 8105928566
+может выдавать и отзывать доступ через «Администраторы». Остальные администраторы
+могут просматривать отчёты, менять настройки и управлять рекламой. Ввод отменяется
+командой /cancel. Для получения отчётов администратору нужно начать диалог с ботом.
+
+- Время отчётов — UTC. Начальная и конечная даты включены. «Новые» впервые
+  замечены в периоде, «вернувшиеся» были активны и до него. Сбор начинается
+  после первого запуска этой версии. Посещения до него не восстанавливаются.
+- В admin.db таблицы аудитории содержат Telegram ID пользователей и групп
+  и календарные дни активности. Отдельные почасовые счётчики и CSV не содержат ID,
+  названий, ссылок, текстов запросов, имён файлов и идентификаторов заданий.
+  Один завершённый запрос учитывается отдельно от числа отправленных вложений.
+  Размер учитывается для измеренных файлов. Экономия от кеша приблизительная.
+- Очередь в DownloadTT.db хранит данные доставки до завершения задания. Общий
+  кеш и ссылки на распознавание не содержат привязки к скачавшему пользователю.
+  Привязка кнопок распознавания вне очереди живёт в памяти час или до перезапуска.
+  При старте снимается привязка старых завершённых запросов. Старые журналы
+  и резервные копии автоматически не переписываются.
+- Права и подписки сохраняются в admin_access.db. Владельцу по умолчанию включены
+  оповещения, сводка за вчера и по понедельникам за прошлую неделю. Изменить это
+  можно в «Подписках». Мониторинг работает внутри запущенного процесса раз в минуту.
+  Для обнаружения полной остановки процесса нужен внешний мониторинг.
+- Настройки сохраняются в admin_settings.json. Ограничения задач по ссылкам и
+  вложений Telegram считаются отдельно. Длительность кружка не превышает 60 секунд.
+  Техработы блокируют новые пользовательские запросы, очередь продолжает работу.
+- Кампании в ads.db создаются выключенными. Даты и лимит показов необязательны.
+  Показ учитывается после публикации заглушки. CTR учитывает первое нажатие
+  кнопки за показ. Бот присылает ссылку в личку или показывает её во всплывающем
+  окне, если личка недоступна. Посещения сайта не отслеживаются.
+
 ---
 
 ## English
@@ -231,7 +284,11 @@ Deno или совместимую версию Node.js в `PATH`.
   assembled into MP4 with the original track when available.
 - Works in private chats, groups, and inline mode.
 - Send a video in a private chat to make a video note (first 60 seconds),
-  identify music, or extract an MP3. Audio files trigger recognition automatically.
+  identify music, extract an MP3 or send a voice message. For audio files choose
+  between music recognition and voice conversion. Voice messages use OGG/Opus.
+  For inline links, select the voice option, then tap the ready button and choose
+  the recording in the same chat within ten minutes. Unverified source links
+  are omitted from captions and buttons.
   Video and audio documents also work.
 - In groups, mention `@dwlttbot` in a reply to the media or in the attachment
   caption. Only the requester can use the menu. It expires after one selection,
@@ -369,9 +426,17 @@ the source and the parts.
   offer circular-mask MP4 (up to 60 seconds) and audio-only MP3 delivery.
 
 Supported sources include TikTok, Instagram, X (Twitter), Threads, YouTube,
-Facebook, Reddit, VK Video, Pinterest, Bluesky, Vimeo, and SoundCloud tracks.
+VK Video, Pinterest, Bluesky, and SoundCloud tracks.
 Depending on the post, the bot can extract videos, photos, GIFs, audio,
 available files, and the text of X and Threads posts.
+
+YouTube and Shorts share one operation per process. Downloads retry transient
+errors with up to four anonymous attempts, then up to four attempts with the
+first available cookie file (`youtube.cookies.txt` in `MEDIA_COOKIES_DIR`).
+Without cookies the limit is four. Delays are 1, 2 and 4 seconds per phase,
+with 8 seconds between phases. Inline previews run once anonymously. Busy inline previews
+ask users to try again. The admin error report separates retries and recoveries
+from final failures without storing URLs or exception text in analytics.
 
 For YouTube, install the packages in `requirements.txt` and add Deno or a
 supported version of Node.js to `PATH`.
@@ -428,3 +493,13 @@ supported version of Node.js to `PATH`.
 At runtime, the project creates `DownloadTT.db`, a `videos/` directory for
 temporary files, and `bot.log`. Automated tests are named `test_*.py`; `test.py`
 is a manual single-download script.
+
+
+### Administration
+
+Use /admin in a private chat. Only Telegram user 8105928566 can change administrator
+roles. Administrators can manage campaigns, runtime settings, monitoring and their
+own subscriptions. Reports and CSV exports use UTC, inclusive dates and aggregate
+counters without user IDs or media URLs. The audience registry stores IDs and
+calendar days separately. Delivery routing is temporary. Keep admin.db,
+admin_access.db, ads.db and admin_settings.json private and persistent across releases.

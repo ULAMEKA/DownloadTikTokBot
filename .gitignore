@@ -12,3 +12,11 @@ assets/ad_placeholder.file_id
 assets/video_loading_minimal.file_id
 *.cookies.txt
 .omc/
+
+admin*.db*
+admin_settings.json
+admin_settings.tmp
+.venv-media/
+DownloadTT.db-*
+ads.db
+ads.db-*

@@ -6,15 +6,13 @@ from unittest.mock import AsyncMock, patch
 from routers import inline_router
 from routers.inline_router import (
     INLINE_EMPTY_QUERY_HINT,
-    INLINE_RETRY_HINT,
-    INLINE_UNAVAILABLE_HINT,
     INLINE_UNSUPPORTED_HINT,
     handle_inline_query,
 )
 from services import inline_preview
 from services.inline_preview import PreviewStatus
 from services.post_media import PostPreview
-from services.queue import AUDIO_ONLY_MODE, INLINE_CONVERSION_PREFIX, VIDEO_NOTE_MODE
+from services.queue import VOICE_MODE, AUDIO_ONLY_MODE, INLINE_CONVERSION_PREFIX, VIDEO_NOTE_MODE
 from utils.telegram_api import MAX_SOURCE_VIDEO_BYTES
 
 
@@ -71,10 +69,10 @@ class InlineHintTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(result.thumbnail_url is None for result in other_results))
         self.assertEqual([item.id for item in other_results], [
             "download_spoiler", "download_no_description", "download_no_description_spoiler",
-            "recognize_music", "download_circle", "download_audio",
+            "recognize_music", "download_circle", "download_audio", "download_voice",
         ])
-        self.assertEqual(other_results[-2].title, "Отправить как кружок")
-        self.assertIn("60 с", other_results[-2].description)
+        self.assertEqual(other_results[-3].title, "Отправить как кружок")
+        self.assertIn("60 с", other_results[-3].description)
 
     async def test_silent_video_only_offers_circle_conversion(self):
         with (
@@ -85,6 +83,7 @@ class InlineHintTests(unittest.IsolatedAsyncioTestCase):
         ids = {result.id for result in call.kwargs["results"]}
         self.assertIn("download_circle", ids)
         self.assertNotIn("download_audio", ids)
+        self.assertNotIn("download_voice", ids)
 
     async def test_storage_is_required_for_inline_conversion(self):
         with (
@@ -95,10 +94,10 @@ class InlineHintTests(unittest.IsolatedAsyncioTestCase):
         ):
             call = await self._answer_for(VIDEO_URL)
         ids = {result.id for result in call.kwargs["results"]}
-        self.assertFalse({"download_circle", "download_audio"} & ids)
+        self.assertFalse({"download_circle", "download_audio", "download_voice"} & ids)
 
     async def test_conversion_keeps_the_inline_message_as_destination(self):
-        for result_id, mode in (("download_circle", VIDEO_NOTE_MODE), ("download_audio", AUDIO_ONLY_MODE)):
+        for result_id, mode in (("download_circle", VIDEO_NOTE_MODE), ("download_audio", AUDIO_ONLY_MODE), ("download_voice", VOICE_MODE)):
             with (
                 self.subTest(mode=mode),
                 patch.object(inline_router, "STORAGE_CHAT_ID", "-1001"),
@@ -121,7 +120,7 @@ class InlineHintTests(unittest.IsolatedAsyncioTestCase):
         ):
             call = await self._answer_for(VIDEO_URL)
         self.assertEqual(call.args[0], [])
-        self.assertEqual(call.kwargs["button"].text, INLINE_UNAVAILABLE_HINT)
+        self.assertEqual(call.kwargs["button"].text, "Не удалось загрузить материал")
 
     async def test_cache_can_serve_video_if_original_is_unavailable(self):
         with (
@@ -135,7 +134,7 @@ class InlineHintTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(inline_router, "check_inline_preview", return_value=PreviewStatus.RETRY):
             call = await self._answer_for("https://youtu.be/12345678901")
         self.assertEqual(call.args[0], [])
-        self.assertEqual(call.kwargs["button"].text, INLINE_RETRY_HINT)
+        self.assertEqual(call.kwargs["button"].text, "Не удалось загрузить материал")
 
 
 class InlinePreviewTests(unittest.IsolatedAsyncioTestCase):

@@ -11,9 +11,10 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from gallery_dl.extractor.message import Message as GalleryMessage
 
+from services import settings
 from utils.links import is_threads_url
 from utils.media_cookies import cookie_files_for_url
-from utils.telegram_api import LOCAL_BOT_API_URL, MAX_SOURCE_VIDEO_BYTES, MAX_TELEGRAM_UPLOAD_BYTES
+from utils.telegram_api import LOCAL_BOT_API_URL, MAX_TELEGRAM_UPLOAD_BYTES
 
 
 MAX_POST_ATTACHMENTS = 20
@@ -100,7 +101,7 @@ def _gallery_preview(messages: list, *, as_post: bool, allow_text: bool) -> Post
     has_audio = False
     has_video = False
     extensions = POST_EXTENSIONS if as_post else PHOTO_EXTENSIONS | VIDEO_EXTENSIONS
-    video_limit = MAX_SOURCE_VIDEO_BYTES if LOCAL_BOT_API_URL or not as_post else MAX_POST_FILE_BYTES
+    video_limit = settings.source_limit() if LOCAL_BOT_API_URL or not as_post else MAX_POST_FILE_BYTES
     for message in messages:
         if not isinstance(message, list) or not message or not isinstance(message[-1], dict):
             continue
@@ -149,7 +150,7 @@ def download_gallery_post(url: str, directory: Path) -> DownloadedPost:
         "--Print-to-file", "after:{_path}", str(manifest),
         *_GALLERY_MEDIA_OPTIONS,
     ]
-    limit = MAX_SOURCE_VIDEO_BYTES if LOCAL_BOT_API_URL else MAX_POST_FILE_BYTES
+    limit = settings.source_limit() if LOCAL_BOT_API_URL else MAX_POST_FILE_BYTES
     command.extend(("--filesize-max", str(limit)))
     if _is_twitter_post(url):
         command.extend((
@@ -404,7 +405,7 @@ def download_threads_post(url: str, directory: Path) -> DownloadedPost:
                         "image/gif": ".gif",
                     }.get(mime, ".mp4" if kind == "video" else ".jpg")
                     path = directory / f"{index:02d}{extension}"
-                    limit = MAX_SOURCE_VIDEO_BYTES if LOCAL_BOT_API_URL and kind == "video" else MAX_POST_FILE_BYTES
+                    limit = settings.source_limit() if LOCAL_BOT_API_URL and kind == "video" else MAX_POST_FILE_BYTES
                     with path.open("wb") as file:
                         for chunk in _stream_response(response, limit):
                             file.write(chunk)

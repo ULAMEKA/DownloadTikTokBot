@@ -1,6 +1,8 @@
 import html
 import re
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
+
+import requests
 
 from gallery_dl.extractor.message import Message as GalleryMessage
 from gallery_dl.extractor.tiktok import TiktokVmpostExtractor
@@ -11,14 +13,14 @@ _SHORT_LINK_HOSTS = {"vm.tiktok.com", "vt.tiktok.com"}
 _TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com", *_SHORT_LINK_HOSTS}
 _INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
 _YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
-_FACEBOOK_HOSTS = {"facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com"}
+_X_HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 _THREADS_HOSTS = {"threads.com", "www.threads.com", "threads.net", "www.threads.net"}
 _MEDIA_PATHS: tuple[tuple[set[str], str], ...] = (
     (_SHORT_LINK_HOSTS, r"/[\w-]+/?"),
     (_TIKTOK_HOSTS, r"/(?:(?:(?:@[^/]+|share)/)?(?:video|photo)/[0-9]+|(?:t|embed(?:/v2)?)/[\w-]+)/?"),
     (_INSTAGRAM_HOSTS, r"/(?:p|reels?|tv)/[A-Za-z0-9_-]+/?"),
     (
-        {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"},
+        _X_HOSTS,
         r"/(?:(?:[A-Za-z0-9_]+|i/web)/status/[0-9]+(?:/(?:photo|video)/[0-9]+)?"
         r"|i/spaces/[A-Za-z0-9]{13})/?",
     ),
@@ -26,26 +28,12 @@ _MEDIA_PATHS: tuple[tuple[set[str], str], ...] = (
     (_YOUTUBE_HOSTS, r"/(?:shorts|live|embed)/[A-Za-z0-9_-]{11}/?"),
     ({"youtu.be"}, r"/[A-Za-z0-9_-]{11}/?"),
     (
-        _FACEBOOK_HOSTS,
-        r"/(?:(?:reel|videos)/[0-9]+|share/(?:r/|v/|p/)?[\w-]+|"
-        r"[^/]+/(?:videos/(?:[^/]+/)?[0-9]+|posts/[\w.-]+|photos/(?:[^/]+/)*[0-9]+))/?",
-    ),
-    ({"fb.watch"}, r"/[\w-]+/?"),
-    (
-        {"reddit.com", "www.reddit.com", "old.reddit.com"},
-        r"/(?:(?:r/[^/]+/|user/[^/]+/)?comments/[a-z0-9]+(?:/[^/]+)?|"
-        r"gallery/[a-z0-9]+|(?:r|u|user)/[^/]+/s/[A-Za-z0-9]+)/?",
-    ),
-    ({"redd.it", "v.redd.it"}, r"/[a-z0-9]+/?"),
-    ({"i.redd.it"}, r"/[\w.-]+"),
-    (
         {"vk.com", "www.vk.com", "m.vk.com", "vkvideo.ru", "www.vkvideo.ru"},
         r"/(?:video|clip)-?[0-9]+_[0-9]+/?",
     ),
     ({"pinterest.com", "www.pinterest.com", "ru.pinterest.com"}, r"/pin/(?:[\w-]+--)?[0-9]+/?"),
     ({"pin.it"}, r"/[\w-]+/?"),
     ({"bsky.app"}, r"/profile/(?:[\w.-]+|did:plc:[a-z0-9]+)/post/[a-z0-9]+/?"),
-    ({"vimeo.com", "www.vimeo.com", "player.vimeo.com"}, r"/(?:video/)?[0-9]+(?:/[\w-]+)?/?"),
     ({"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}, r"/[\w-]+/(?!sets/?$)[\w-]+/?"),
 )
 
@@ -78,10 +66,6 @@ def clean_video_url(url: str) -> str:
     query = parse_qs(parts.query)
     if host in _YOUTUBE_HOSTS and path.rstrip("/") == "/watch":
         query_keys = ("v",)
-    elif host in _FACEBOOK_HOSTS and path.rstrip("/") in {"/watch", "/photo", "/photo.php"}:
-        query_keys = ("v",) if path.rstrip("/") == "/watch" else ("fbid",)
-    elif host == "player.vimeo.com":
-        query_keys = ("h",)
     else:
         query_keys = ()
     cleaned_query = urlencode({key: query[key][0] for key in query_keys if key in query})
@@ -90,10 +74,114 @@ def clean_video_url(url: str) -> str:
     return urlunsplit(("https", host, path, cleaned_query, ""))
 
 
+# Download links can contain opaque sharing tokens. Only direct public post
+# paths are allowed to leave the bot, even when read from an old cache.
+_PUBLIC_PATHS = (
+    (_TIKTOK_HOSTS - _SHORT_LINK_HOSTS, r"/(?:@[A-Za-z0-9._]+/)?(?:video|photo)/[0-9]+/?"),
+    (_INSTAGRAM_HOSTS, r"/(?:p|reels?|tv)/[A-Za-z0-9_-]+/?"),
+    (_THREADS_HOSTS, r"/@[A-Za-z0-9_.]+/post/[A-Za-z0-9_-]+/?"),
+    (_YOUTUBE_HOSTS, r"/(?:watch|(?:shorts|live|embed)/[A-Za-z0-9_-]{11})/?"),
+    ({"youtu.be"}, r"/[A-Za-z0-9_-]{11}/?"),
+    (_X_HOSTS,
+     r"/(?:(?:[A-Za-z0-9_]+|i/web)/status/[0-9]+(?:/(?:photo|video)/[0-9]+)?|i/spaces/[A-Za-z0-9]{13})/?"),
+    ({"vk.com", "www.vk.com", "m.vk.com", "vkvideo.ru", "www.vkvideo.ru"}, r"/(?:video|clip)-?[0-9]+_[0-9]+/?"),
+    ({"bsky.app"}, r"/profile/(?:[A-Za-z0-9.-]+|did:plc:[a-z0-9]+)/post/[a-z0-9]+/?"),
+    ({"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}, r"/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/?"),
+)
+
+
+def public_source_url(url: str | None) -> str | None:
+    """Fail closed. Never echo a short link, arbitrary redirect or access token."""
+    if not url or len(url) > 2048 or any(ord(c) < 32 for c in url):
+        return None
+    try:
+        cleaned = clean_video_url(url)
+        if not is_downloadable_video_url(cleaned):
+            return None
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return None
+    host, path = parts.hostname, parts.path
+    if host in _X_HOSTS:
+        status = re.search(r"/status/([0-9]+)", path)
+        if status:
+            return f"https://x.com/i/web/status/{status[1]}"
+    if host in {"pinterest.com", "www.pinterest.com", "ru.pinterest.com"}:
+        match = re.fullmatch(r"/pin/(?:[\w-]+--)?([0-9]+)/?", path)
+        return f"https://www.pinterest.com/pin/{match[1]}/" if match else None
+    if parts.query and host not in _YOUTUBE_HOSTS:
+        return None
+    if any(host in hosts and re.fullmatch(pattern, path) for hosts, pattern in _PUBLIC_PATHS):
+        return cleaned
+    return None
+
+
+# Extractor text can include redirects and bare domains that the input parser
+# deliberately ignores. Match the entire URL before inspecting its destination.
+_DESCRIPTION_URL = re.compile(
+    r"(?:https?://|//|(?<![\w.-])(?:[\w-]{1,63}\.)+[a-z]{2,63}(?=[/?#]))"
+    r"""[^\s<>"«»]+""",
+    re.IGNORECASE,
+)
+
+
+def public_description(text: str | None) -> str:
+    """Keep punctuation around links while removing unverified destinations."""
+    def replace(match: re.Match) -> str:
+        value = match[0]
+        address = value.rstrip(_TRAILING_URL_CHARS)
+        safe = public_source_url(address.removeprefix("//"))
+        return (safe or "") + value[len(address):]
+
+    return _DESCRIPTION_URL.sub(replace, text or "").strip()
+
+
+def is_source_host(host: str) -> bool:
+    return host.lower().rstrip(".") in _SUPPORTED_HOSTS
+
+
+def _share_hosts(host: str, path: str) -> set[str] | None:
+    if host == "pin.it":
+        return {"pin.it", "pinterest.com", "www.pinterest.com", "ru.pinterest.com"}
+    if host in _THREADS_HOSTS and path.startswith(("/share/", "/t/")):
+        return _THREADS_HOSTS
+    return None
+
+
+def _resolve_share(url: str, hosts: set[str]) -> str:
+    """Only request known share routes and validate each hop before following it."""
+    current = url
+    seen = set()
+    for _ in range(3):
+        if current in seen or not is_downloadable_video_url(current):
+            break
+        seen.add(current)
+        try:
+            response = requests.head(current, allow_redirects=False, timeout=(2, 2))
+            location = response.headers.get("Location")
+            if response.status_code not in {301, 302, 303, 307, 308} or not location:
+                break
+            current = clean_video_url(urljoin(current, location))
+            target = urlsplit(current)
+        except (ValueError, requests.RequestException):
+            break
+        if target.hostname not in hosts:
+            break
+        if public_source_url(current):
+            return current
+        if not _share_hosts(target.hostname, target.path):
+            break
+    # The downloader may still support the short form. It cannot be published.
+    return url
+
+
 def canonicalize_video_url(url: str) -> str:
-    """Разворачивает короткую TikTok-ссылку и возвращает очищенный URL."""
+    """Resolve supported share links for downloading, independently of publication."""
     cleaned = clean_video_url(url)
     parts = urlsplit(cleaned)
+    hosts = _share_hosts(parts.hostname, parts.path)
+    if hosts:
+        return _resolve_share(cleaned, hosts)
     if parts.hostname not in _TIKTOK_HOSTS or (
         parts.hostname not in _SHORT_LINK_HOSTS and not parts.path.startswith("/t/")
     ):
@@ -115,8 +203,12 @@ def canonicalize_video_url(url: str) -> str:
         if not queued_url:
             break
         current = clean_video_url(queued_url)
-        if urlsplit(current).hostname not in _SHORT_LINK_HOSTS:
+        if urlsplit(current).hostname not in _TIKTOK_HOSTS:
+            break
+        if public_source_url(current):
             return current
+        if urlsplit(current).hostname not in _SHORT_LINK_HOSTS:
+            break
     return cleaned
 
 
@@ -147,9 +239,6 @@ def is_downloadable_video_url(url: str) -> bool:
     path = parts.path.rstrip("/")
     if host in _YOUTUBE_HOSTS and path == "/watch":
         return bool(re.fullmatch(r"[A-Za-z0-9_-]{11}", query.get("v", [""])[0]))
-    if host in _FACEBOOK_HOSTS and path in {"/watch", "/photo", "/photo.php"}:
-        key = "v" if path == "/watch" else "fbid"
-        return bool(re.fullmatch(r"[0-9]+", query.get(key, [""])[0]))
     return any(
         host in hosts and re.fullmatch(pattern, parts.path)
         for hosts, pattern in _MEDIA_PATHS

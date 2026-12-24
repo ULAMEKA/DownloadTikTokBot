@@ -42,8 +42,9 @@ from gallery_dl.extractor.tiktok import TiktokPostExtractor, TiktokVmpostExtract
 
 from db.session import SessionLocal
 from db.models import DownloadQueue, MusicRequest
+from services import music_context
 from caption import CAPTION_LIMIT, build_caption, source_link
-from promo import AD_DISPLAY_SECONDS
+from services import settings, telemetry, inline_voice, analytics, youtube_retry
 from services.media_cache import (
     CachedVideo,
     MediaIdentity,
@@ -73,7 +74,8 @@ from services.post_media import (
     download_gallery_post,
     download_threads_post,
 )
-from utils.links import is_threads_url, uses_post_downloader
+from utils.links import is_threads_url, uses_post_downloader, public_source_url, public_description
+from utils.messages import DOWNLOAD_ERROR
 from utils.media_cookies import cookie_files_for_url
 from utils.telegram_api import (
     LOCAL_BOT_API_URL,
@@ -104,7 +106,8 @@ _VIDEO_EXTENSIONS = {".m4v", ".mkv", ".mov", ".mp4", ".webm"}
 DEFAULT_FORMAT = "bestvideo*+bestaudio/best"
 VIDEO_NOTE_MODE = "video_note"
 AUDIO_ONLY_MODE = "audio"
-CONVERTED_DOWNLOAD_MODES = (VIDEO_NOTE_MODE, AUDIO_ONLY_MODE)
+VOICE_MODE = "voice"
+CONVERTED_DOWNLOAD_MODES = (VIDEO_NOTE_MODE, AUDIO_ONLY_MODE, VOICE_MODE)
 INLINE_CONVERSION_PREFIX = "inline_convert:"
 VIDEO_NOTE_MAX_SECONDS = 60
 VIDEO_NOTE_SIZE = 384
@@ -125,7 +128,7 @@ QUEUE_ERROR_BACKOFF_SECONDS = 1.0
 FINALIZATION_RETRY_INITIAL_SECONDS = 0.25
 FINALIZATION_RETRY_MAX_SECONDS = 5.0
 QUEUE_LIMIT_MESSAGE = (
-    "Можно поставить в очередь не больше 2 видео одновременно. "
+    "Достигнут лимит одновременных загрузок. "
     "Дождись завершения текущих загрузок."
 )
 _placeholder_ready_at: dict[tuple[str, int], float] = {}
@@ -290,6 +293,7 @@ class JobStageMetrics:
             yield
         finally:
             duration_ms = round((time.monotonic() - started) * 1000)
+            telemetry.stage(name, duration_ms)
             self.durations_ms[name] = self.durations_ms.get(name, 0) + duration_ms
 
     def log_summary(
@@ -405,12 +409,7 @@ class ConvertedMediaTooLargeError(Exception):
 
 
 def _source_video_too_large(size: int | None) -> bool:
-    return size is not None and size > MAX_SOURCE_VIDEO_BYTES
-
-
-def _source_size_limit_message() -> str:
-    limit_gb = MAX_SOURCE_VIDEO_BYTES // 1_000_000_000
-    return f"❌ Видео больше {limit_gb} ГБ. Выберите ролик меньшего размера."
+    return size is not None and size > settings.source_limit()
 
 
 class PartialVideoDeliveryError(Exception):
@@ -449,7 +448,7 @@ async def enqueue_download(
             .select_from(DownloadQueue)
             .where(DownloadQueue.user_id == user_id)
         )
-        if result.scalar_one() >= MAX_ACTIVE_DOWNLOADS_PER_USER:
+        if result.scalar_one() >= settings.get("jobs"):
             return False
 
         item.user_id = user_id
@@ -485,7 +484,7 @@ def notify_queue_enqueued() -> None:
 
 def hold_placeholder(chat_id: str, message_id: int) -> None:
     _placeholder_ready_at[(chat_id, message_id)] = (
-        asyncio.get_running_loop().time() + AD_DISPLAY_SECONDS
+        asyncio.get_running_loop().time() + settings.get("delay")
     )
 
 
@@ -495,7 +494,7 @@ def release_placeholder(chat_id: str, message_id: int) -> None:
 
 def hold_inline_placeholder(inline_message_id: str) -> None:
     _inline_placeholder_ready_at[inline_message_id] = (
-        asyncio.get_running_loop().time() + AD_DISPLAY_SECONDS
+        asyncio.get_running_loop().time() + settings.get("delay")
     )
 
 
@@ -771,6 +770,39 @@ def require_fast_h264_format(inspection: MediaInspection) -> str:
     raise NoFastH264FormatError("Источник не содержит совместимый H.264/AAC поток")
 
 
+def _extract_ydl(url, options, *, download, preview=False):
+    youtube = analytics.platform_for(url) == "youtube"
+    if youtube:
+        options = dict(options, retries=0, fragment_retries=0, extractor_retries=0,
+                       concurrent_fragment_downloads=1)
+
+    def extract(cookie_file=None):
+        opts = dict(options, cookiefile=str(cookie_file)) if cookie_file else options
+        with (nullcontext() if preview or youtube else _ydl_lock), yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=download)
+            if download:
+                return info
+            if not isinstance(info, dict):
+                raise MediaPreparationError("yt-dlp не вернул метаданные")
+            return ydl.sanitize_info(info)
+
+    if not youtube:
+        return extract()
+    if preview:
+        return youtube_retry.run(extract, preview=True)
+
+    files = cookie_files_for_url(url)
+
+    def authenticated():
+        # yt-dlp writes its cookie jar on close. Keep the original read-only.
+        with tempfile.TemporaryDirectory() as directory:
+            jar = Path(directory) / "youtube.cookies.txt"
+            shutil.copyfile(files[0], jar)
+            return extract(jar)
+
+    return youtube_retry.run(extract, authenticated=authenticated if files else None)
+
+
 def inspect_media(url: str, *, preview: bool = False) -> MediaInspection:
     last_error: Exception | None = None
     with _ydl_option_variants(url) as variants:
@@ -783,11 +815,7 @@ def inspect_media(url: str, *, preview: bool = False) -> MediaInspection:
                         **opts, "socket_timeout": 3, "retries": 0,
                         "extractor_retries": 0, "playlist_items": f"1:{MAX_POST_ATTACHMENTS}",
                     }
-                with (nullcontext() if preview else _ydl_lock), yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                    info = ydl.extract_info(url, download=False)
-                    if not isinstance(info, dict):
-                        raise MediaPreparationError("yt-dlp не вернул метаданные")
-                    sanitized = ydl.sanitize_info(info)
+                sanitized = _extract_ydl(url, opts, download=False, preview=preview)
                 if not isinstance(sanitized, dict):
                     raise MediaPreparationError("yt-dlp вернул некорректные метаданные")
                 return _inspection_from_snapshot(url, sanitized)
@@ -850,6 +878,10 @@ def _ydl_base_options(cookie_file: Path | None = None) -> dict[str, object]:
 @contextmanager
 def _ydl_option_variants(url: str):
     variants = [_ydl_base_options()]
+    if analytics.platform_for(url) == "youtube":
+        # _extract_ydl owns both phases under one lock and one attempt budget.
+        yield variants
+        return
     cookie_copies: list[Path] = []
     for cookie_file in cookie_files_for_url(url):
         descriptor, temporary_name = tempfile.mkstemp(
@@ -945,11 +977,10 @@ def _ydl_download(
                 **base_options,
                 "outtmpl": outtmpl,  # cspell:disable-line
                 "format": format_id or DEFAULT_FORMAT,
-                "max_filesize": MAX_SOURCE_VIDEO_BYTES,
+                "max_filesize": settings.source_limit(),
             }
             try:
-                with _ydl_lock, yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                    info = ydl.extract_info(url, download=True)
+                info = _extract_ydl(url, opts, download=True)
                 if not info:
                     raise MediaPreparationError("yt-dlp не вернул метаданные")
                 expected_size = _to_int(info.get("filesize") or info.get("filesize_approx"))
@@ -984,7 +1015,7 @@ def _ydl_download_from_info_file(
                 **base_options,
                 "outtmpl": outtmpl,  # cspell:disable-line
                 "format": format_id,
-                "max_filesize": MAX_SOURCE_VIDEO_BYTES,
+                "max_filesize": settings.source_limit(),
             }
             try:
                 info = _load_info_snapshot(info_path.name.removesuffix(".info.json"))
@@ -1654,7 +1685,7 @@ def _gallery_download(
                 "--option", "extractor.tiktok.audio=true",
                 "--option", "extractor.instagram.videos=true",
             ]
-            command.extend(("--filesize-max", str(MAX_SOURCE_VIDEO_BYTES)))
+            command.extend(("--filesize-max", str(settings.source_limit())))
             if current_cookie_file is not None:
                 command.extend((
                     "--cookies", str(current_cookie_file),
@@ -1761,13 +1792,17 @@ def _download_media(
 def _convert_download(
     source: Path, output: Path, *, audio_only: bool,
     input_options: tuple[str, ...] = (), probe: MediaProbe | None = None,
-    circle_mask: bool = False,
+    circle_mask: bool = False, voice: bool = False,
 ) -> None:
     command = [FFMPEG_EXE, "-loglevel", "error", "-y", *input_options, "-i", str(source)]
-    if audio_only:
+    if audio_only or voice:
         if not (probe or _probe_media(source, input_options)).has_audio:
             raise MissingAudioError
-        command.extend(("-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "128k"))
+        command.extend(("-map", "0:a:0", "-vn"))
+        if voice:
+            command.extend(("-c:a", "libopus", "-ac", "1", "-ar", "48000", "-b:a", "48k", "-f", "ogg"))
+        else:
+            command.extend(("-c:a", "libmp3lame", "-b:a", "128k"))
     else:
         square = (
             "crop='min(iw,ih/sar)':'min(ih,iw*sar)',"
@@ -1791,7 +1826,7 @@ def _convert_download(
             command.extend(("-map", "0:V:0", "-vf", square))
         command.extend((
             "-map", "0:a:0?",
-            "-t", str(VIDEO_NOTE_MAX_SECONDS),
+            "-t", str(settings.get("note")),
             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-maxrate", "2M", "-bufsize", "4M",
             "-c:a", "aac", "-b:a", "96k", "-af", "apad", "-shortest",
@@ -1821,13 +1856,14 @@ def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
                 "format": "bv*[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1]/bv*+ba/b/bv/ba",
                 "playlist_items": f"1:{MAX_POST_ATTACHMENTS}",
                 "match_filter": reject_live,
-                "max_filesize": MAX_SOURCE_VIDEO_BYTES,
+                "max_filesize": settings.source_limit(),
             }
             info = None
             try:
-                with _ydl_lock, yt_dlp.YoutubeDL(options) as ydl:
-                    info = ydl.extract_info(url, download=True)
+                info = _extract_ydl(url, options, download=True)
             except yt_dlp.utils.DownloadError:
+                if analytics.platform_for(url) == "youtube":
+                    raise
                 logging.info("yt-dlp не получил все вложения публикации")
 
             paths = []
@@ -1861,12 +1897,10 @@ def _download_post(url: str, directory: Path) -> DownloadedPost:
 
     parts = urlsplit(url)
     host = parts.hostname or ""
-    video_domains = ("youtube.com", "youtu.be", "vimeo.com", "soundcloud.com", "vk.com", "vkvideo.ru")
+    video_domains = ("youtube.com", "youtu.be", "soundcloud.com", "vk.com", "vkvideo.ru")
     prefers_video = (
         any(host == domain or host.endswith("." + domain) for domain in video_domains)
-        or host in {"v.redd.it", "fb.watch"}
-        or parts.path.startswith(("/reel/", "/watch", "/share/r/", "/share/v/", "/i/spaces/"))
-        or "/videos/" in parts.path
+        or parts.path.startswith(("/reel/", "/watch", "/i/spaces/"))
     )
     if prefers_video:
         post = _download_post_ytdlp(url, directory / "video")
@@ -2068,11 +2102,9 @@ async def _show_download_error(
     chat_id: str,
     inline_message_id: str | None,
     placeholder_message_id: int | None,
-    text: str,
-    source_url: str | None = None,
 ) -> None:
-    if source_url:
-        text = f"{text}\n\n{source_link(source_url)}"
+    telemetry.fail("delivery")
+    text = DOWNLOAD_ERROR
     if inline_message_id:
         try:
             await bot.edit_message_caption(
@@ -2208,14 +2240,7 @@ async def _deliver_video(
             # Без file_id в inline-режиме залить файл нельзя — меняем
             # плейсхолдер на ошибку, иначе он висит вечно.
             logging.warning("inline_message_id есть, но file_id отсутствует — пропускаем")
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                None,
-                "❌ Не удалось доставить видео. Попробуй ещё раз.",
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, None)
             return None
         # Источник и лайки остаются в подписи видео.
         ready_at = _inline_placeholder_ready_at.pop(inline_message_id, 0)
@@ -2643,55 +2668,51 @@ async def try_deliver_cached_video(
             cached.source_url or canonical_url,
             None,
         )
-    try:
-        await deliver_cached_video(
-            bot,
-            cached,
-            chat_id=chat_id,
-            fallback_source_url=canonical_url,
-            inline_message_id=inline_message_id,
-            reply_to_message_id=reply_to_message_id,
-            has_spoiler=has_spoiler,
-            without_description=without_description,
-            music_deep_link=music_deep_link,
-        )
-        return True
-    except TelegramBadRequest as error:
-        if not is_invalid_cached_file_id_error(error):
-            raise
-        await invalidate_cached_video(session, cached.cache_key)
-        return False
-    except MediaPreparationError as error:
-        if not is_multipart_inline:
-            raise
-        # Ссылку на полное видео подготовить не удалось (например, getMe недоступен) —
-        # пусть очередь попробует ещё раз вместо мгновенной ошибки.
-        logging.warning("Cached multipart inline delivery deferred to queue: %s", error)
-        return False
-    except PartialVideoDeliveryError as error:
-        if _is_invalid_file_id_cause(error):
+    entry = "inline" if inline_message_id else "group" if str(chat_id).startswith("-") else "private"
+    mode = "_".join(k for k, v in (("no_description", without_description), ("spoiler", has_spoiler)) if v)
+    async with telemetry.track(canonical_url, entry, mode or "video"):
+        try:
+            await deliver_cached_video(
+                bot,
+                cached,
+                chat_id=chat_id,
+                fallback_source_url=canonical_url,
+                inline_message_id=inline_message_id,
+                reply_to_message_id=reply_to_message_id,
+                has_spoiler=has_spoiler,
+                without_description=without_description,
+                music_deep_link=music_deep_link,
+            )
+            telemetry.delivered("video", cached=True)
+            return True
+        except TelegramBadRequest as error:
+            if not is_invalid_cached_file_id_error(error):
+                telemetry.fail('delivery')
+                raise
             await invalidate_cached_video(session, cached.cache_key)
-        await _show_download_error(
-            bot,
-            chat_id,
-            None,
-            None,
-            _partial_delivery_text(error),
-            canonical_url,
-        )
-        return True
+            return False
+        except MediaPreparationError as error:
+            if not is_multipart_inline:
+                telemetry.fail('delivery')
+                raise
+            # Ссылку на полное видео подготовить не удалось (например, getMe недоступен) —
+            # пусть очередь попробует ещё раз вместо мгновенной ошибки.
+            logging.warning("Cached multipart inline delivery deferred to queue: %s", error)
+            return False
+        except PartialVideoDeliveryError as error:
+            telemetry.fail("partial")
+            if _is_invalid_file_id_cause(error):
+                await invalidate_cached_video(session, cached.cache_key)
+            await _show_download_error(bot, chat_id, None, None)
+            return True
+        except Exception:
+            telemetry.fail("delivery")
+            raise
 
 
 def _is_invalid_file_id_cause(error: BaseException) -> bool:
     cause = error.__cause__
     return isinstance(cause, TelegramBadRequest) and is_invalid_cached_file_id_error(cause)
-
-
-def _partial_delivery_text(error: PartialVideoDeliveryError) -> str:
-    return (
-        f"❌ Отправлено частей: {error.delivered} из {error.total}. "
-        "Остальные части доставить не удалось — отправьте ссылку ещё раз."
-    )
 
 
 def _remove_download_files(filename: str) -> None:
@@ -2710,7 +2731,7 @@ def can_offer_music(without_description: bool, _inline_message_id: str | None) -
 
 def can_attach_music_link(without_description: bool) -> bool:
     """Caption deep-links work for every captioned video, including inline mode."""
-    return not without_description
+    return settings.get("music") and not without_description
 
 
 def _music_chunk_starts(duration: float) -> range:
@@ -2735,8 +2756,8 @@ def _add_music_track(tracks: list[MusicTrack], start: int, response: object) -> 
     if not isinstance(track, dict):
         return
 
-    title = str(track.get("title") or "").strip()
-    artist = str(track.get("subtitle") or "").strip()
+    title = public_description(str(track.get("title") or ""))
+    artist = public_description(str(track.get("subtitle") or ""))
     if not title:
         return
     if not artist:
@@ -2807,7 +2828,8 @@ def _music_message_parts(text: str, suffix: str | None = None) -> list[str]:
 
 
 def _music_status_text(text: str, source_url: str | None) -> str:
-    return f"{text}\n\n{source_link(source_url)}" if source_url else text
+    source = source_link(source_url) if source_url else ""
+    return f"{text}\n\n{source}" if source else text
 
 
 def _probe_duration(video_path: Path) -> float | None:
@@ -3043,6 +3065,26 @@ def _music_request_snapshot(request: MusicRequest) -> MusicRequestSnapshot:
     )
 
 
+
+async def scrub_finished_music_requests() -> None:
+    """Remove identity from historical finished and retryable requests at startup.
+
+    Queued jobs retain routing until finalization. Unclaimed deep links remain usable.
+    Old completed buttons expire across restarts because their context is in memory only.
+    """
+    async with SessionLocal() as session:
+        await session.execute(
+            update(MusicRequest)
+            .where(MusicRequest.state == "ready", or_(MusicRequest.user_id != "", MusicRequest.chat_id != "", MusicRequest.status_message_id.is_not(None), MusicRequest.inline_message_id.is_not(None)))
+            .values(state="expired", user_id="", chat_id="", status_message_id=None, inline_message_id=None)
+        )
+        await session.execute(
+            update(MusicRequest)
+            .where(MusicRequest.state == "done")
+            .values(user_id="", chat_id="", status_message_id=None, inline_message_id=None)
+        )
+        await session.commit()
+
 async def _load_music_request(token: str) -> MusicRequestSnapshot | None:
     async with SessionLocal() as session:
         request = await session.get(MusicRequest, token)
@@ -3100,10 +3142,20 @@ async def _finish_music_job(
             request.state = "ready" if retry else "done"
             if not retry:
                 request.music_tracks = music_tracks or ""
+        snapshot = _music_request_snapshot(request) if request is not None else None
+        if request is not None:
+            if retry:
+                request.format_id = "music-retry:" + (request.format_id or "")
+            request.user_id = ""
+            request.chat_id = ""
+            request.status_message_id = None
+            request.inline_message_id = None
         if item is not None:
             await session.delete(item)
         await session.commit()
-        return _music_request_snapshot(request) if request is not None else None
+        if snapshot is not None:
+            music_context.put(snapshot)
+        return snapshot
 
     return await _retry_finalization_transaction(job_id, "finish_music", finish)
 
@@ -3133,7 +3185,7 @@ async def _process_music_job(
                 metrics=metrics,
             )
             if music_tracks is None:
-                result_text = "❌ Не удалось распознать музыку. Попробуйте ещё раз."
+                result_text = DOWNLOAD_ERROR
                 retry = True
             else:
                 result_text = ""
@@ -3149,15 +3201,18 @@ async def _process_music_job(
         except Exception:
             logging.exception("Ошибка распознавания музыки: job_id=%s", job.id)
             request = await _finish_music_job(job.id, token, None, retry=True)
-            result_text = "❌ Не удалось распознать музыку. Попробуйте ещё раз."
+            result_text = DOWNLOAD_ERROR
             music_tracks = None
             retry = True
 
         if request is None:
             return
         with metrics.stage("delivery"):
+            telemetry.delivered("recognition")
+            if music_tracks:
+                telemetry.delivered("match")
             if retry:
-                await update_music_request_message(bot, request, result_text, retry=True)
+                await update_music_request_message(bot, request, result_text, include_source=False)
             else:
                 await show_music_request_result(bot, request, music_tracks)
     finally:
@@ -3348,6 +3403,7 @@ async def queue_music_deep_link(
         .where(
             MusicRequest.token == token,
             MusicRequest.state == "ready",
+            (MusicRequest.format_id.is_(None) | ~MusicRequest.format_id.startswith("music-retry:")),
             MusicRequest.user_id == "",
             MusicRequest.chat_id == "",
             MusicRequest.status_message_id.is_(None),
@@ -3534,6 +3590,7 @@ async def _try_deliver_worker_cache(
             await _invalidate_worker_cached_video(cached.cache_key)
         raise
 
+    telemetry.delivered("video", cached=True)
     _remove_download_files(job.filename)
     await _finish_video_job(job.id, None)
     return True
@@ -3817,6 +3874,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
                 metrics.split_attempts += error.attempts
                 raise
         parts = split_outcome.parts
+        output_bytes = sum(telemetry.file_size(path) for path in parts)
         part_dir = split_outcome.part_dir
         metrics.split_attempts += split_outcome.attempts
         if len(parts) > 1:
@@ -3884,6 +3942,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
                         without_description=without_description,
                         share_link=share_link,
                     )
+                telemetry.delivered("video", output_bytes)
                 return
             if (
                 can_attach_music_link(without_description)
@@ -3911,6 +3970,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
                     without_description=without_description,
                     music_deep_link=music_deep_link,
                 )
+            telemetry.delivered("video", output_bytes)
             placeholder_message_id = None
             for part in parts:
                 part.unlink(missing_ok=True)
@@ -3969,6 +4029,8 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
                 without_description=without_description,
                 music_deep_link=music_deep_link,
             )
+        if not inline_message_id or result_file_id:
+            telemetry.delivered("video", output_bytes)
         if result_file_id and not file_id:
             file_id = result_file_id
         cache_update = None
@@ -3986,6 +4048,7 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
         return
 
     except PartialVideoDeliveryError as error:
+        telemetry.fail("partial")
         logging.warning(
             "Видео доставлено частично: chat=%s url=%s %s/%s",
             chat_id,
@@ -3997,114 +4060,63 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
         _remove_download_files(filename)
         with metrics.stage("delivery"):
             # Плейсхолдер уже заменён первыми частями — пишем отдельным сообщением.
-            await _show_download_error(
-                bot,
-                chat_id,
-                None,
-                None,
-                _partial_delivery_text(error),
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, None, None)
         await _discard_job(job.id)
 
     except MissingAudioError:
+        telemetry.fail("unsupported")
         logging.warning("Источник не отдал аудиодорожку: chat=%s url=%s", chat_id, tiktok_link)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                placeholder_message_id,
-                "❌ TikTok не отдал аудиодорожку. Видео не отправлено без звука — попробуйте позже.",
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, placeholder_message_id)
         await _discard_job(job.id)
 
     except NoFastH264FormatError:
         metrics.preparation_mode = "rejected_no_fast_h264"
+        telemetry.fail("unsupported")
         logging.info("Источник не отдал быстрый H.264-вариант: chat=%s url=%s", chat_id, tiktok_link)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                placeholder_message_id,
-                "❌ Не удалось загрузить видео.",
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, placeholder_message_id)
         await _discard_job(job.id)
 
     except MediaPreparationError:
+        telemetry.fail("conversion")
         logging.exception("Не удалось подготовить совместимое видео: chat=%s url=%s", chat_id, tiktok_link)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                placeholder_message_id,
-                "❌ Не удалось загрузить видео.",
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, placeholder_message_id)
         await _discard_job(job.id)
 
     except VideoTooLargeError:
-        logging.info("Исходное видео превышает лимит %s байт: chat=%s url=%s", MAX_SOURCE_VIDEO_BYTES, chat_id, tiktok_link)
+        telemetry.fail("size")
+        logging.info("Исходное видео превышает лимит %s байт: chat=%s url=%s", settings.source_limit(), chat_id, tiktok_link)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                placeholder_message_id,
-                _source_size_limit_message(),
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, placeholder_message_id)
         await _discard_job(job.id)
 
     except VideoSplitError:
+        telemetry.fail("conversion")
         logging.warning("Не удалось разделить видео: chat=%s url=%s", chat_id, tiktok_link, exc_info=True)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                placeholder_message_id,
-                "❌ Не удалось безопасно разделить видео. "
-                "Попробуйте другое видео или повторите позже.",
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, placeholder_message_id)
         await _discard_job(job.id)
 
     except (TelegramBadRequest, TelegramEntityTooLarge, TelegramForbiddenError) as error:
         logging.warning("Telegram delivery error for chat %s: %s", chat_id, error)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                placeholder_message_id,
-                "❌ Не удалось доставить видео. Возможно, оно слишком большое.",
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, placeholder_message_id)
         await _discard_job(job.id)
 
     except Exception:
+        telemetry.fail("download")
         logging.exception("Ошибка загрузки: chat=%s url=%s", chat_id, tiktok_link)
         _remove_download_files(filename)
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot,
-                chat_id,
-                inline_message_id,
-                placeholder_message_id,
-                "❌ Не удалось загрузить видео.",
-                source_url,
-            )
+            await _show_download_error(bot, chat_id, inline_message_id, placeholder_message_id)
         await asyncio.sleep(3)
         await _discard_job(job.id)
     finally:
@@ -4121,6 +4133,26 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
         )
 
 
+async def _prepare_inline_voice(bot: Bot, job: QueueJob, inline_id: str, output: Path) -> None:
+    if not STORAGE_CHAT_ID:
+        raise MediaPreparationError("Для голосового нужен канал-хранилище")
+    stored = await bot.send_voice(
+        chat_id=STORAGE_CHAT_ID, voice=FSInputFile(output), disable_notification=True, **_upload_options(),
+    )
+    try:
+        if not stored.voice:
+            raise MediaPreparationError("Telegram не распознал голосовое сообщение")
+        key = inline_voice.prepare(str(job.user_id or job.chat_id), stored.voice.file_id,
+                                   analytics.platform_for(job.tiktok_link), telemetry.file_size(output))
+        await bot.edit_message_text(
+            inline_message_id=inline_id,
+            text="🎙 Голосовое готово. Нажмите кнопку и выберите запись в этом чате в течение 10 минут.",
+            reply_markup=inline_voice.markup(key),
+        )
+    finally:
+        await _cleanup_storage_messages(bot, [stored.message_id])
+
+
 async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
     if not job.chat_id or not job.filename or not job.tiktok_link:
         await _discard_job(job.id)
@@ -4128,7 +4160,8 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
 
     inline_conversion = job.inline_conversion
     mode, inline_id = inline_conversion if inline_conversion else (job.direct_mode, None)
-    audio_only = mode == AUDIO_ONLY_MODE
+    voice = mode == VOICE_MODE
+    audio_only = mode in (AUDIO_ONLY_MODE, VOICE_MODE)
     circle_mask = bool(inline_id) and not audio_only
     metrics = JobStageMetrics(job_id=job.id)
     queue_wait_ms = _queue_wait_ms(job.enqueued_at)
@@ -4138,12 +4171,8 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
         else None
     )
     source_base = VIDEO_DIR / job.filename
-    output = source_base.with_suffix(".audio.mp3" if audio_only else ".note.mp4")
+    output = source_base.with_suffix(".voice.ogg" if voice else ".audio.mp3" if audio_only else ".note.mp4")
     source_format = "bestaudio/best/bestvideo" if audio_only else f"{DEFAULT_FORMAT}/bestvideo"
-    error_text = (
-        "❌ Не удалось подготовить аудиодорожку."
-        if audio_only else "❌ Не удалось подготовить кружок."
-    )
     try:
         try:
             loop = asyncio.get_running_loop()
@@ -4166,7 +4195,7 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                     with metrics.stage("prepare"):
                         metrics.preparation_mode = mode
                         await asyncio.to_thread(
-                            _convert_download, source, output, audio_only=audio_only, circle_mask=circle_mask,
+                            _convert_download, source, output, audio_only=audio_only, circle_mask=circle_mask, voice=voice,
                         )
             else:
                 with metrics.stage("download"):
@@ -4193,7 +4222,7 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                 with metrics.stage("prepare"):
                     metrics.preparation_mode = mode
                     await asyncio.to_thread(
-                        _convert_download, source, output, audio_only=audio_only, circle_mask=circle_mask,
+                        _convert_download, source, output, audio_only=audio_only, circle_mask=circle_mask, voice=voice,
                     )
 
             if output.stat().st_size > MAX_TELEGRAM_PART_BYTES:
@@ -4203,7 +4232,11 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                 if placeholder_id:
                     ready_at = _placeholder_ready_at.get((job.chat_id, placeholder_id), 0)
                     await asyncio.sleep(max(0, ready_at - loop.time()))
-                if inline_id:
+                if voice and inline_id:
+                    await _prepare_inline_voice(bot, job, inline_id, output)
+                elif voice:
+                    await bot.send_voice(chat_id=job.chat_id, voice=FSInputFile(output), **_upload_options())
+                elif inline_id:
                     if not STORAGE_CHAT_ID:
                         raise MediaPreparationError("Для inline-конвертации требуется канал-хранилище")
                     await _deliver_inline_post(
@@ -4224,16 +4257,19 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                         video_note=FSInputFile(output),
                         length=VIDEO_NOTE_SIZE,
                     )
+                # Inline preparation is not a delivery. Count it when Telegram
+                # confirms the user selected the cached voice result.
+                if not (voice and inline_id):
+                    telemetry.delivered("voice" if voice else "audio" if audio_only else "video",
+                                        telemetry.file_size(output))
         except MissingAudioError:
-            error_text = (
-                "❌ В источнике нет доступной аудиодорожки."
-                if audio_only else error_text
-            )
+            telemetry.fail("unsupported")
         except VideoTooLargeError:
-            error_text = _source_size_limit_message()
+            telemetry.fail("size")
         except ConvertedMediaTooLargeError:
-            error_text = "❌ Файл слишком большой для отправки в Telegram."
+            telemetry.fail("size")
         except Exception:
+            telemetry.fail("conversion")
             logging.exception("Ошибка загрузки в формате %s: job=%s", mode, job.id)
         else:
             await _discard_job(job.id)
@@ -4245,9 +4281,7 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
             return
 
         with metrics.stage("delivery"):
-            await _show_download_error(
-                bot, job.chat_id, inline_id, placeholder_id, error_text, job.tiktok_link,
-            )
+            await _show_download_error(bot, job.chat_id, inline_id, placeholder_id)
         await _discard_job(job.id)
     finally:
         if placeholder_id:
@@ -4319,16 +4353,18 @@ async def _deliver_inline_post(
     source_url: str,
 ) -> None:
     markup = None
-    if len(files) > 1:
+    public = public_source_url(source_url)
+    if len(files) > 1 and public:
         markup = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Все вложения в публикации", url=source_url),
+            InlineKeyboardButton(text="Все вложения в публикации", url=public),
         ]])
-    if not files or not STORAGE_CHAT_ID:
-        if files:
-            caption = f"Вложения доступны в публикации.\n\n{source_link(source_url)}"
+    if files and not STORAGE_CHAT_ID:
+        telemetry.fail("delivery")
+        raise PostUnavailableError(DOWNLOAD_ERROR)
+    if not files:
         await bot.edit_message_text(
             inline_message_id=inline_id,
-            text=caption or source_link(source_url),
+            text=caption or DOWNLOAD_ERROR,
             parse_mode=ParseMode.HTML,
             reply_markup=markup,
         )
@@ -4369,7 +4405,10 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
     try:
         with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix=f"{job.filename}_parts_") as directory:
             work_dir = Path(directory)
+            started = time.monotonic()
             post = await asyncio.to_thread(_download_post, source_url, work_dir)
+            telemetry.stage("download", round((time.monotonic() - started) * 1000))
+            started = time.monotonic()
             files = []
             skipped = post.skipped
             oversized = False
@@ -4383,6 +4422,7 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
                         VideoSplitError, subprocess.SubprocessError, OSError):
                     skipped += 1
                     logging.warning("Не удалось подготовить вложение: job=%s", job.id, exc_info=True)
+            telemetry.stage("prepare", round((time.monotonic() - started) * 1000))
             if not files and (not post.description or skipped):
                 if oversized:
                     raise VideoTooLargeError
@@ -4392,10 +4432,11 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
                 post.description, source_url, with_source=True, has_spoiler=has_spoiler,
             )
             if not files:
-                text = html.quote(_truncate_telegram_text(post.description, 3800))
+                text = html.quote(_truncate_telegram_text(public_description(post.description) or "Нет доступного текста.", 3800))
                 if has_spoiler:
                     text = f"<tg-spoiler>{text}</tg-spoiler>"
                 caption = f"{text}\n\n{source_link(source_url)}"
+            started = time.monotonic()
             loop = asyncio.get_running_loop()
             if inline_id:
                 ready_at = _inline_placeholder_ready_at.get(inline_id, 0)
@@ -4408,7 +4449,7 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
                 if files:
                     await _deliver_post_files(bot, chat_id, files, caption, has_spoiler)
                     if skipped:
-                        await bot.send_message(chat_id=chat_id, text="Некоторые вложения загрузить не удалось.")
+                        await bot.send_message(chat_id=chat_id, text=DOWNLOAD_ERROR)
                 else:
                     await bot.send_message(
                         chat_id=chat_id,
@@ -4420,15 +4461,23 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
                         await bot.delete_message(chat_id=chat_id, message_id=placeholder_id)
                     except Exception:
                         logging.warning("Не удалось удалить сообщение о загрузке", exc_info=True)
+            telemetry.stage("delivery", round((time.monotonic() - started) * 1000))
+            if skipped:
+                telemetry.fail("partial")
+            sent = files[:1] if inline_id else files
+            if len(sent) > 1:
+                telemetry.delivered("album")
+            for kind, path in sent:
+                telemetry.delivered(kind, telemetry.file_size(path))
+            if not sent:
+                telemetry.delivered("text")
     except VideoTooLargeError:
-        await _show_download_error(bot, chat_id, inline_id, placeholder_id, _source_size_limit_message(), source_url)
+        telemetry.fail("size")
+        await _show_download_error(bot, chat_id, inline_id, placeholder_id)
     except Exception:
+        telemetry.fail("download")
         logging.info("Не удалось скачать публикацию: job=%s", job.id, exc_info=True)
-        await _show_download_error(
-            bot, chat_id, inline_id, placeholder_id,
-            "❌ Не удалось загрузить материалы публикации. Проверьте, что ссылка открывается.",
-            source_url,
-        )
+        await _show_download_error(bot, chat_id, inline_id, placeholder_id)
     finally:
         if inline_id:
             release_inline_placeholder(inline_id)
@@ -4451,18 +4500,36 @@ async def process_queue(bot: Bot) -> None:
                     job = await _load_next_job()
                     if job is None:
                         continue
-                if job.is_music:
-                    await _process_music_job(
-                        bot,
-                        job,
-                        job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
-                    )
-                elif job.direct_mode in CONVERTED_DOWNLOAD_MODES or job.inline_conversion:
-                    await _process_converted_download(bot, job)
-                elif job.tiktok_link and uses_post_downloader(job.tiktok_link):
-                    await _process_post_job(bot, job)
-                else:
-                    await _process_video_job(bot, job)
+                async with telemetry.job_tracking(job):
+                    telemetry.stage("queue", _queue_wait_ms(job.enqueued_at) or 0)
+                    if job.tiktok_link and analytics.platform_for(job.tiktok_link) in settings.RETIRED:
+                        telemetry.fail("unsupported")
+                        if job.is_music:
+                            token = job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX)
+                            request = await _finish_music_job(job.id, token, None, retry=False)
+                            if request:
+                                await update_music_request_message(bot, request, DOWNLOAD_ERROR, include_source=False)
+                        else:
+                            inline_id = None if job.direct_mode else job.inline_message_id
+                            if job.inline_conversion:
+                                inline_id = job.inline_conversion[1]
+                            elif inline_id:
+                                inline_id = inline_id.removeprefix("spoiler:").removeprefix("no_description:")
+                            placeholder = -(job.reply_to_message_id or 0)
+                            await _show_download_error(bot, job.chat_id, inline_id, placeholder if placeholder > 0 else None)
+                            await _drop_failed_job(job)
+                    elif job.is_music:
+                        await _process_music_job(
+                            bot,
+                            job,
+                            job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
+                        )
+                    elif job.direct_mode in CONVERTED_DOWNLOAD_MODES or job.inline_conversion:
+                        await _process_converted_download(bot, job)
+                    elif job.tiktok_link and uses_post_downloader(job.tiktok_link):
+                        await _process_post_job(bot, job)
+                    else:
+                        await _process_video_job(bot, job)
         except asyncio.CancelledError:
             raise
         except Exception:
