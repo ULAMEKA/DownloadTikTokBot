@@ -20,6 +20,7 @@ from services.media_cache import (
     is_invalid_cached_file_id_error,
 )
 from services.queue import (
+    deliver_album,
     MUSIC_START_PREFIX,
     QUEUE_LIMIT_MESSAGE,
     TELEGRAM_START_PAYLOAD_LIMIT,
@@ -38,7 +39,7 @@ WELCOME_MESSAGE = """👋 <b>Привет! Я @dwlttbot</b>
 
 • TikTok
 • Instagram
-• YouTube и Shorts
+• YouTube и Shorts — только в личке с ботом
 • X (Twitter)
 • Threads
 • VK Видео
@@ -67,6 +68,18 @@ async def start_handler(
     session: AsyncSession,
 ):
     payload = (message.text or "").partition(" ")[2].strip()
+    if payload.startswith("album_"):
+        token = payload.removeprefix("album_")
+        if (message.chat.type != ChatType.PRIVATE or not message.from_user
+                or not re.fullmatch(r"[a-f0-9]{32}", token)):
+            await message.answer(DOWNLOAD_ERROR)
+            return
+        try:
+            await deliver_album(message.bot, session, str(message.chat.id), token)
+        except Exception:
+            logging.warning("Не удалось отправить альбом")
+            await message.answer(DOWNLOAD_ERROR)
+        return
     if payload.startswith(MUSIC_START_PREFIX):
         await _start_music_deep_link(message, session, payload)
         return

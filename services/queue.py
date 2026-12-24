@@ -41,7 +41,7 @@ from gallery_dl.extractor.message import Message as GalleryMessage
 from gallery_dl.extractor.tiktok import TiktokPostExtractor, TiktokVmpostExtractor
 
 from db.session import SessionLocal
-from db.models import DownloadQueue, MusicRequest
+from db.models import AlbumCache, DownloadQueue, MusicRequest
 from services import music_context
 from caption import CAPTION_LIMIT, build_caption, source_link
 from services import settings, telemetry, inline_voice, analytics, youtube_retry
@@ -74,7 +74,7 @@ from services.post_media import (
     download_gallery_post,
     download_threads_post,
 )
-from utils.links import is_threads_url, uses_post_downloader, public_source_url, public_description
+from utils.links import is_threads_url, uses_post_downloader, public_description
 from utils.messages import DOWNLOAD_ERROR
 from utils.media_cookies import cookie_files_for_url
 from utils.telegram_api import (
@@ -776,21 +776,17 @@ def _youtube_resolution(item):
     return min(_to_int(item.get("width")) or 0, _to_int(item.get("height")) or 0)
 
 
-def youtube_qualities(formats):
-    return sorted({size for item in formats if (size := _youtube_resolution(item)) > 0}, reverse=True)
-
-
-def youtube_formats(formats, quality):
-    """Keep the chosen video tier and all standalone audio tracks for yt-dlp."""
-    if quality is None:
-        quality = next((size for size in youtube_qualities(formats) if size <= 720), None)
-    if not quality or not any(_youtube_resolution(item) == quality for item in formats):
+def youtube_formats(formats):
+    """Treat a few pixels of encoder padding as 720p on either orientation."""
+    sizes = {_youtube_resolution(item) for item in formats}
+    quality = 720 if 720 in sizes else max((n for n in sizes if 0 < n <= 728), default=0)
+    if not quality:
         return []
     return [item for item in formats if _youtube_resolution(item) == quality
             or (not _has_video(item) and _has_audio(item))]
 
 
-def _extract_ydl(url, options, *, download, preview=False, youtube_video=False, quality=None):
+def _extract_ydl(url, options, *, download, preview=False, youtube_video=False):
     youtube = analytics.platform_for(url) == "youtube"
     if youtube:
         options = dict(options, retries=0, fragment_retries=0, extractor_retries=0,
@@ -803,7 +799,7 @@ def _extract_ydl(url, options, *, download, preview=False, youtube_video=False, 
                 select = ydl.format_selector
 
                 def select_quality(context):
-                    formats = youtube_formats(context["formats"], quality)
+                    formats = youtube_formats(context["formats"])
                     if not formats:
                         return []
                     return select({**context, "formats": formats})
@@ -1868,7 +1864,7 @@ def _convert_download(
     subprocess.run(command, check=True, capture_output=True, timeout=300 if input_options else None)
 
 
-def _download_post_ytdlp(url: str, directory: Path, quality: int | None = None) -> DownloadedPost:
+def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
     directory.mkdir()
 
     def reject_live(info: dict, *, incomplete: bool = False) -> str | None:
@@ -1890,7 +1886,7 @@ def _download_post_ytdlp(url: str, directory: Path, quality: int | None = None) 
             }
             info = None
             try:
-                info = _extract_ydl(url, options, download=True, youtube_video=True, quality=quality)
+                info = _extract_ydl(url, options, download=True, youtube_video=True)
             except yt_dlp.utils.DownloadError:
                 if analytics.platform_for(url) == "youtube":
                     raise
@@ -1921,7 +1917,7 @@ def _download_post_ytdlp(url: str, directory: Path, quality: int | None = None) 
     return DownloadedPost()
 
 
-def _download_post(url: str, directory: Path, quality: int | None = None) -> DownloadedPost:
+def _download_post(url: str, directory: Path) -> DownloadedPost:
     if is_threads_url(url):
         return download_threads_post(url, directory)
 
@@ -1933,8 +1929,8 @@ def _download_post(url: str, directory: Path, quality: int | None = None) -> Dow
         or parts.path.startswith(("/reel/", "/watch", "/i/spaces/"))
     )
     if prefers_video:
-        post = _download_post_ytdlp(url, directory / "video", quality)
-        if post.files:
+        post = _download_post_ytdlp(url, directory / "video")
+        if post.files or analytics.platform_for(url) == "youtube":
             return post
 
     gallery = directory / "gallery"
@@ -1958,7 +1954,7 @@ def _first_post_audio(files: tuple[Path, ...]) -> Path | None:
     )
 
 
-def _prepare_post_file(path: Path, *, preserve_size=False) -> tuple[str, Path]:
+def _prepare_post_file(path: Path) -> tuple[str, Path]:
     suffix = path.suffix.lower()
     size = path.stat().st_size
     if suffix in PHOTO_EXTENSIONS:
@@ -2031,9 +2027,8 @@ def _prepare_post_file(path: Path, *, preserve_size=False) -> tuple[str, Path]:
             else:
                 command.extend((
                     "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    "-vf", ("scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1" if preserve_size else
-                            "scale=w='min(iw,1920)':h='min(ih,1920)':"
-                            "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"),
+                    "-vf", "scale=w='min(iw,1920)':h='min(ih,1920)':"
+                    "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
                 ))
                 if shrink_for_cloud:
                     bitrate = max(100_000, int(MAX_POST_FILE_BYTES * 7 / probe.duration) - 128_000)
@@ -2116,8 +2111,8 @@ def _split_video(
     raise VideoSplitError(attempts=attempt)
 
 
-def _prepare_post_attachment(path: Path, work_dir: Path, *, preserve_size=False) -> list[tuple[str, Path]]:
-    kind, prepared = _prepare_post_file(path, preserve_size=preserve_size)
+def _prepare_post_attachment(path: Path, work_dir: Path) -> list[tuple[str, Path]]:
+    kind, prepared = _prepare_post_file(path)
     if LOCAL_BOT_API_URL and kind == "video":
         size = prepared.stat().st_size
         if _source_video_too_large(size):
@@ -3209,6 +3204,9 @@ async def _process_music_job(
                 await _discard_job(job.id)
                 return
 
+            if request.inline_message_id and analytics.platform_for(request.tiktok_link) == "youtube":
+                await _finish_music_job(job.id, token, None, retry=False)
+                return
             music_tracks = await _recognize_music_from_source(
                 request.tiktok_link,
                 job.filename,
@@ -4346,15 +4344,16 @@ def _post_media_options(kind: str, caption: str | None, has_spoiler: bool) -> di
     return options
 
 
-async def _send_post_file(bot: Bot, chat_id: str, kind: str, path: Path, **options):
+async def _send_post_file(bot: Bot, chat_id: str, kind: str, path: Path | str, **options):
     send = getattr(bot, f"send_{kind}")
-    return await send(chat_id=chat_id, **{kind: FSInputFile(path)}, **options, **_upload_options())
+    media = FSInputFile(path) if isinstance(path, Path) else path
+    return await send(chat_id=chat_id, **{kind: media}, **options, **_upload_options())
 
 
 async def _deliver_post_files(
     bot: Bot,
     chat_id: str,
-    files: list[tuple[str, Path]],
+    files: Sequence[tuple[str, Path | str]],
     caption: str | None,
     has_spoiler: bool,
 ) -> None:
@@ -4370,9 +4369,28 @@ async def _deliver_post_files(
                 media = []
                 for index, (kind, path) in enumerate(batch):
                     options = _post_media_options(kind, caption if index == 0 else None, has_spoiler)
-                    media.append(_POST_MEDIA_TYPES[kind](media=FSInputFile(path), **options))
+                    attachment = FSInputFile(path) if isinstance(path, Path) else path
+                    media.append(_POST_MEDIA_TYPES[kind](media=attachment, **options))
                 await bot.send_media_group(chat_id=chat_id, media=media, **_upload_options())
             caption = None
+
+
+async def deliver_album(bot: Bot, session: AsyncSession, chat_id: str, token: str) -> None:
+    album = await session.get(AlbumCache, token)
+    if album is None or settings.blocked(album.platform):
+        raise PostUnavailableError(DOWNLOAD_ERROR)
+    files = json.loads(album.files)
+    platform, spoiler = album.platform, bool(album.spoiler)
+    await session.rollback()
+    async with telemetry.track("", "private", "album", platform=platform):
+        try:
+            await _deliver_post_files(bot, chat_id, files, None, spoiler)
+        except Exception:
+            telemetry.fail("delivery")
+            raise
+        telemetry.delivered("album", cached=True)
+        for kind, _ in files:
+            telemetry.delivered(kind)
 
 
 async def _deliver_inline_post(
@@ -4384,11 +4402,6 @@ async def _deliver_inline_post(
     source_url: str,
 ) -> None:
     markup = None
-    public = public_source_url(source_url)
-    if len(files) > 1 and public:
-        markup = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Все вложения в публикации", url=public),
-        ]])
     if files and not STORAGE_CHAT_ID:
         telemetry.fail("delivery")
         raise PostUnavailableError(DOWNLOAD_ERROR)
@@ -4401,20 +4414,41 @@ async def _deliver_inline_post(
         )
         return
 
-    kind, path = files[0]
-    stored = await _send_post_file(bot, STORAGE_CHAT_ID, kind, path)
+    stored_ids = []
+    cached = []
     try:
-        media = getattr(stored, kind)
-        file_id = media[-1].file_id if kind == "photo" else media.file_id
+        for kind, path in files:
+            stored = await _send_post_file(bot, STORAGE_CHAT_ID, kind, path)
+            stored_ids.append(stored.message_id)
+            media = getattr(stored, kind)
+            file_id = media[-1].file_id if kind == "photo" else media.file_id
+            cached.append((kind, file_id))
+
+        if len(cached) > 1:
+            username = await _get_music_bot_username(bot)
+            if not username:
+                raise PostUnavailableError(DOWNLOAD_ERROR)
+            token = uuid.uuid4().hex
+            async with SessionLocal() as session:
+                session.add(AlbumCache(token=token, platform=analytics.platform_for(source_url),
+                                       files=json.dumps(cached), spoiler=int(has_spoiler)))
+                await session.commit()
+            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text="Получить весь альбом", url=f"https://t.me/{username}?start=album_{token}",
+            )]])
+            if caption:
+                caption = caption.removesuffix(source_link(source_url)).rstrip() or None
+
+        first_kind, first_id = cached[0]
         await bot.edit_message_media(
             inline_message_id=inline_id,
-            media=_POST_MEDIA_TYPES[kind](
-                media=file_id, **_post_media_options(kind, caption, has_spoiler),
+            media=_POST_MEDIA_TYPES[first_kind](
+                media=first_id, **_post_media_options(first_kind, caption, has_spoiler),
             ),
             reply_markup=markup,
         )
     finally:
-        await _cleanup_storage_messages(bot, [stored.message_id])
+        await _cleanup_storage_messages(bot, stored_ids)
 
 
 async def _process_post_job(bot: Bot, job: QueueJob) -> None:
@@ -4437,15 +4471,7 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
         with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix=f"{job.filename}_parts_") as directory:
             work_dir = Path(directory)
             started = time.monotonic()
-            selected = None
-            if (not inline_id and not str(chat_id).startswith("-")
-                    and analytics.platform_for(source_url) == "youtube"
-                    and re.fullmatch(r"yt:[1-9][0-9]{1,4}", job.format_id or "")):
-                selected = int(job.format_id[3:])
-            if selected:
-                post = await asyncio.to_thread(_download_post, source_url, work_dir, selected)
-            else:
-                post = await asyncio.to_thread(_download_post, source_url, work_dir)
+            post = await asyncio.to_thread(_download_post, source_url, work_dir)
             telemetry.stage("download", round((time.monotonic() - started) * 1000))
             started = time.monotonic()
             files = []
@@ -4453,7 +4479,7 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
             oversized = False
             for path in post.files:
                 try:
-                    files.extend(await asyncio.to_thread(_prepare_post_attachment, path, work_dir, preserve_size=bool(selected)))
+                    files.extend(await asyncio.to_thread(_prepare_post_attachment, path, work_dir))
                 except VideoTooLargeError:
                     skipped += 1
                     oversized = True
@@ -4541,7 +4567,15 @@ async def process_queue(bot: Bot) -> None:
                         continue
                 async with telemetry.job_tracking(job):
                     telemetry.stage("queue", _queue_wait_ms(job.enqueued_at) or 0)
-                    if job.tiktok_link and analytics.platform_for(job.tiktok_link) in settings.RETIRED:
+                    platform = analytics.platform_for(job.tiktok_link or "")
+                    if platform == "youtube" and (
+                        str(job.chat_id).startswith("-")
+                        or (job.inline_message_id and not job.direct_mode and not job.is_music)
+                    ):
+                        telemetry.fail("unsupported")
+                        await _drop_failed_job(job)
+                        continue
+                    if platform in settings.RETIRED:
                         telemetry.fail("unsupported")
                         if job.is_music:
                             token = job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX)

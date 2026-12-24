@@ -130,9 +130,18 @@ class InlineHintTests(unittest.IsolatedAsyncioTestCase):
             call = await self._answer_for(VIDEO_URL)
         self.assertEqual(call.kwargs["results"][0].description, "Из кеша")
 
+    async def test_youtube_is_private_only(self):
+        for url in ("https://youtu.be/12345678901", "https://youtube.com/shorts/abcdefghijk"):
+            with patch.object(inline_router, "check_inline_preview") as preview:
+                call = await self._answer_for(url)
+                self.assertEqual(call.args[0], [])
+                self.assertIn("личке", call.kwargs["button"].text)
+                self.assertIsNone(await inline_router._canonical_url(url))
+                preview.assert_not_called()
+
     async def test_temporary_failure_has_retry_message(self):
         with patch.object(inline_router, "check_inline_preview", return_value=PreviewStatus.RETRY):
-            call = await self._answer_for("https://youtu.be/12345678901")
+            call = await self._answer_for("https://x.com/user/status/123")
         self.assertEqual(call.args[0], [])
         self.assertEqual(call.kwargs["button"].text, "Не удалось загрузить материал")
 

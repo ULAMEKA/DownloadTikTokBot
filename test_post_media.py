@@ -185,18 +185,49 @@ class PostDeliveryTests(unittest.IsolatedAsyncioTestCase):
         bot.delete_message.assert_awaited_once_with(chat_id="42", message_id=55)
         discard.assert_awaited_once_with(job.id)
 
-    async def test_inline_uses_first_attachment_and_links_to_full_post(self):
-        bot = SimpleNamespace(
-            send_photo=AsyncMock(return_value=SimpleNamespace(
-                photo=[SimpleNamespace(file_id="photo-id")], message_id=15,
-            )),
-            edit_message_media=AsyncMock(),
-            delete_message=AsyncMock(),
-        )
+    async def test_inline_album_opens_in_private_for_any_platform(self):
+        from routers.command_router import start_handler
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from db.models import AlbumCache
+        from caption import build_caption
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as conn:
+            await conn.run_sync(AlbumCache.__table__.create)
+        sessions = async_sessionmaker(engine)
+        bot = AsyncMock()
+        bot.send_photo.return_value = SimpleNamespace(photo=[SimpleNamespace(file_id="photo-id")], message_id=15)
+        bot.send_video.return_value = SimpleNamespace(video=SimpleNamespace(file_id="video-id"), message_id=16)
         files = [("photo", Path("photo.jpg")), ("video", Path("clip.mp4"))]
-        with patch.object(queue, "STORAGE_CHAT_ID", "-1001"):
-            await queue._deliver_inline_post(bot, "inline-id", files, None, False, X_URL)
-        edit = bot.edit_message_media.await_args.kwargs
-        self.assertEqual(edit["media"].media, "photo-id")
-        self.assertEqual(edit["reply_markup"].inline_keyboard[0][0].url, "https://x.com/i/web/status/123")
-        bot.delete_message.assert_awaited_once_with(chat_id="-1001", message_id=15)
+        for source in (X_URL, THREADS_URL, "https://instagram.com/p/ABC/", "https://www.tiktok.com/@a/photo/123",
+                       "https://bsky.app/profile/a.example/post/abc", "https://pin.it/SECRET"):
+            bot.reset_mock()
+            caption = build_caption("text", source, with_source=True)
+            with (patch.object(queue, "SessionLocal", sessions), patch.object(queue, "STORAGE_CHAT_ID", "-1001"),
+                  patch.object(queue, "_get_music_bot_username", AsyncMock(return_value="dwlttbot"))):
+                await queue._deliver_inline_post(bot, "inline-id", files, caption, True, source)
+            edit = bot.edit_message_media.await_args.kwargs
+            self.assertEqual(edit["media"].media, "photo-id")
+            self.assertNotIn("href", edit["media"].caption)
+            url = edit["reply_markup"].inline_keyboard[0][0].url
+            self.assertRegex(url, r"^https://t[.]me/dwlttbot[?]start=album_[a-f0-9]{32}$")
+            self.assertEqual(bot.delete_message.await_count, 2)
+            msg = SimpleNamespace(text="/start " + url.partition("=")[2], chat=SimpleNamespace(type="private", id=77),
+                                  from_user=SimpleNamespace(id=77), bot=bot, answer=AsyncMock())
+            async with sessions() as session:
+                await start_handler(msg, session)
+            bot.send_media_group.assert_awaited_once()
+            group = bot.send_media_group.await_args.kwargs
+            self.assertEqual(group["chat_id"], "77")
+            self.assertEqual([x.media for x in group["media"]], ["photo-id", "video-id"])
+            self.assertTrue(all(x.has_spoiler for x in group["media"]))
+
+    async def test_no_album_link_on_single_file_or_text(self):
+        bot = AsyncMock()
+        bot.send_photo.return_value = SimpleNamespace(photo=[SimpleNamespace(file_id="file")], message_id=17)
+        with patch.object(queue, "STORAGE_CHAT_ID", "-1001"), patch.object(queue, "SessionLocal") as sessions:
+            await queue._deliver_inline_post(bot, "id", [("photo", Path("a"))], None, False, X_URL)
+            await queue._deliver_inline_post(bot, "id", [], "text", False, X_URL)
+            sessions.assert_not_called()
+        self.assertIsNone(bot.edit_message_media.await_args.kwargs["reply_markup"])
+        self.assertIsNone(bot.edit_message_text.await_args.kwargs["reply_markup"])

@@ -220,11 +220,13 @@ def cache_media_id(url: str) -> str | None:
     return identity.media_id if identity is not None else None
 
 
-def find_video_url(text: str) -> str | None:
+def find_video_url(text: str, *, allow_youtube: bool = True) -> str | None:
     for match in SUPPORTED_URL_RE.finditer(text):
         try:
             url = clean_video_url(match.group(0))
         except ValueError:
+            continue
+        if not allow_youtube and urlsplit(url).hostname in _YOUTUBE_HOSTS | {"youtu.be"}:
             continue
         if is_downloadable_video_url(url):
             return url

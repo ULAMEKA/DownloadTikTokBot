@@ -39,6 +39,14 @@ class VideoCache(Base):
     file_ids = Column(String, nullable=True)
 
 
+class AlbumCache(Base):
+    __tablename__ = "AlbumCache"
+    token = Column(String, primary_key=True)
+    platform = Column(String, nullable=False)
+    files = Column(String, nullable=False)
+    spoiler = Column(Integer, nullable=False)
+
+
 class MusicRequest(Base):
     __tablename__ = "MusicRequest"
     token = Column(String, primary_key=True)

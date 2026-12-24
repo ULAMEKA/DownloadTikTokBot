@@ -59,7 +59,7 @@ _CONVERSION_RESULTS = {"download_circle": VIDEO_NOTE_MODE, "download_audio": AUD
 
 
 async def _canonical_url(text: str) -> str | None:
-    url = find_video_url(text)
+    url = find_video_url(text, allow_youtube=False)
     if url is None:
         return None
     try:
@@ -153,7 +153,10 @@ async def handle_inline_query(query: InlineQuery, session: AsyncSession):
         await inline_voice.answer(query, text)
         return
 
-    url = find_video_url(text)
+    url = find_video_url(text, allow_youtube=False)
+    if not url and analytics.platform_for(find_video_url(text) or "") == "youtube":
+        await _answer_inline_hint(query, settings.blocked("youtube", inline=True))
+        return
     if url is None or not is_downloadable_video_url(url):
         # Пустой запрос или ссылка ещё набирается — подсказываем, а не пугаем ошибкой.
         if url is None and (not text or is_partial_video_url(text)):

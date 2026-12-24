@@ -17,6 +17,8 @@ from routers.ads_router import ads_router
 from routers.operations_router import operations_router
 from services import analytics, monitor, settings, telemetry
 from middleware.db_session import DBSessionMiddleware
+from db.models import AlbumCache
+from db.session import engine
 from routers.command_router import commands_router
 from routers.inline_router import inline_router
 from services.queue import process_queue, scrub_finished_music_requests
@@ -55,6 +57,8 @@ async def main():
     # перед первым стартом (или после изменения схемы). Здесь таблицы
     # считаются уже существующими.
     settings.load()
+    async with engine.begin() as connection:
+        await connection.run_sync(AlbumCache.__table__.create, checkfirst=True)
     await analytics.init()
     await scrub_finished_music_requests()
     telemetry.enabled = True

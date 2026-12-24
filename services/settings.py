@@ -67,6 +67,8 @@ def source_limit():
 def blocked(platform="", *, inline=False, music=False):
     if get("maintenance"):
         return "Бот на техническом обслуживании. Попробуйте позже."
+    if inline and platform == "youtube":
+        return "YouTube и Shorts доступны только в личке с ботом."
     if inline and not get("inline"):
         return "Inline-режим временно отключён."
     if music and not get("music"):

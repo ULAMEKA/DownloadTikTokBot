@@ -14,15 +14,22 @@ class ActivityMiddleware(BaseMiddleware):
         user = event.from_user
         message = event.message if isinstance(event, CallbackQuery) else event
         chat = getattr(message, "chat", None)
+        inline = isinstance(event, (InlineQuery, ChosenInlineResult))
+        text = event.query if inline else event.text if isinstance(event, Message) else ""
+        group = chat and chat.type in ("group", "supergroup")
+        url = find_video_url(text or "", allow_youtube=not group and not inline)
+        if not url and (group or inline) and analytics.platform_for(find_video_url(text or "") or "") == "youtube":
+            if isinstance(event, InlineQuery):
+                from routers.inline_router import _answer_inline_hint
+                await _answer_inline_hint(event, settings.blocked("youtube", inline=True))
+            return
         if telemetry.enabled and user and not user.is_bot:
             try:
                 await analytics.touch(user.id, chat.id if chat and chat.type in ("group", "supergroup") else None)
             except Exception:
                 logging.warning("Не удалось обновить счётчик аудитории")
 
-        inline = isinstance(event, (InlineQuery, ChosenInlineResult))
-        text = event.query if inline else event.text if isinstance(event, Message) else ""
-        platform = analytics.platform_for(find_video_url(text or "") or "")
+        platform = analytics.platform_for(url or "")
         music = ((data.get("is_video") is False and chat and chat.type != "private")
                  or isinstance(event, CallbackQuery) and (event.data or "").startswith((MUSIC_JOB_PREFIX, "attachment:music:"))
                  or isinstance(event, ChosenInlineResult) and event.result_id == "recognize_music"

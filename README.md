@@ -163,19 +163,19 @@ YouTube, VK Видео, Pinterest, Bluesky и треки
 SoundCloud. В зависимости от публикации бот извлекает ролики, фото, GIF,
 аудио, доступные файлы и текст постов X и Threads.
 
-В личке после выбора режима загрузки видео YouTube или Shorts бот показывает
-доступные разрешения. В группах, inline и при конвертации он выбирает 720p
-по короткой стороне или ближайшее доступное разрешение ниже 720p.
+YouTube и Shorts доступны только в личке. В группах бот игнорирует эти ссылки,
+а в inline предлагает открыть личку без обращения к YouTube. Бот выбирает 720p
+по короткой стороне при загрузке, без отдельного запроса качества. Если 720p
+нет, выбирается лучший доступный поток до 728 пикселей включительно, чтобы
+поддержать нестандартные размеры вроде 722p.
 
-Для YouTube и Shorts бот выполняет одну операцию за раз на процесс. При временной
-ошибке загрузки бот делает до четырёх попыток без авторизации, затем до четырёх
-с первым доступным файлом cookies (`youtube.cookies.txt` в `MEDIA_COOKIES_DIR`).
-Без файла бот останавливается после четвёртой попытки. Паузы внутри каждой
-серии составляют 1, 2 и 4 секунды, между сериями — 8 секунд. Inline-проверка
-выполняется один раз без cookies.
-Если загрузчик занят, inline-проверка предлагает попробовать позже. В разделе
-«Ошибки» админ-панели повторы и успешные загрузки после повтора учитываются
-отдельно от итоговых ошибок. Ссылки и тексты исключений в статистику не попадают.
+За раз выполняется одна операция YouTube. Интервал между загрузками и повторами
+составляет минимум 5 секунд. При временной ошибке бот делает до четырёх попыток
+без авторизации, затем через 8 секунд до четырёх с первым файлом cookies
+(`youtube.cookies.txt` в `MEDIA_COOKIES_DIR`). Три итоговых отказа доступа
+или ограничения частоты за 5 минут приостанавливают запросы YouTube на 5 минут.
+В это время новые запросы завершаются общей ошибкой. Статистика повторов и
+итоговых ошибок не содержит ссылок и текстов исключений.
 
 Для YouTube установите зависимости из `requirements.txt` и добавьте
 Deno или совместимую версию Node.js в `PATH`.
@@ -188,7 +188,10 @@ Deno или совместимую версию Node.js в `PATH`.
   музыки не запускаются.
 - Для обычных TikTok-роликов и Reels нужен совместимый H.264/AAC источник.
 - Из публикации извлекается до 20 вложений. В inline-режиме бот показывает
-  первое доступное вложение. Ссылку на альбом бот добавляет только после проверки.
+  первое доступное вложение. Только если есть дополнительные файлы, появляется
+  кнопка «Получить весь альбом». При переходе в личку бот выдаёт все файлы
+  по случайному коду. Общий кеш AlbumCache в DownloadTT.db хранит типы файлов,
+  Telegram file_id, площадку и признак спойлера без ссылок и ID пользователей.
 - **Голосовые по ссылке.** В личке выберите «Отправить как голосовое». В inline
   при наличии звука и канала хранения выберите тот же пункт. После подготовки
   нажмите «Отправить голосовое» и выберите готовую запись в текущем чате.
@@ -434,17 +437,15 @@ VK Video, Pinterest, Bluesky, and SoundCloud tracks.
 Depending on the post, the bot can extract videos, photos, GIFs, audio,
 available files, and the text of X and Threads posts.
 
-Private YouTube and Shorts video downloads offer the available resolutions.
-Groups, inline downloads and conversions use 720p on the shorter side or
-the highest available resolution below 720p.
-
-YouTube and Shorts share one operation per process. Downloads retry transient
-errors with up to four anonymous attempts, then up to four attempts with the
-first available cookie file (`youtube.cookies.txt` in `MEDIA_COOKIES_DIR`).
-Without cookies the limit is four. Delays are 1, 2 and 4 seconds per phase,
-with 8 seconds between phases. Inline previews run once anonymously. Busy inline previews
-ask users to try again. The admin error report separates retries and recoveries
-from final failures without storing URLs or exception text in analytics.
+YouTube and Shorts work only in private chats. The downloader selects 720p
+on the shorter side without an extra metadata request. If unavailable, it
+uses the highest resolution up to 728 pixels to accommodate sizes like 722p.
+Downloads and retries are at least 5 seconds apart. After four anonymous
+attempts, the bot waits 8 seconds before up to four authenticated attempts
+with the first cookie file (`youtube.cookies.txt` in `MEDIA_COOKIES_DIR`).
+Three final access or rate-limit failures within five minutes pause YouTube
+for five minutes. Requests during the pause return the generic error.
+Retry and error statistics contain no URLs or exception text.
 
 For YouTube, install the packages in `requirements.txt` and add Deno or a
 supported version of Node.js to `PATH`.
@@ -457,7 +458,10 @@ supported version of Node.js to `PATH`.
   not started.
 - Regular TikTok videos and Reels require a compatible H.264/AAC source.
 - The bot extracts up to 20 attachments per post. Inline mode displays the
-  first available attachment and links to the original post for albums.
+  first available attachment. Only multi-file posts have a button that opens
+  the bot to deliver all files privately. AlbumCache in DownloadTT.db maps a
+  random token to Telegram file IDs, file types, platform and spoiler status.
+  It stores no user IDs, chat IDs or source URLs.
 - Post availability depends on the platform. Some links require configured
   cookies or public access.
 - Private-chat option buttons expire after 10 minutes and are lost on restart.

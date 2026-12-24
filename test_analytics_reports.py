@@ -32,6 +32,7 @@ class AnalyticsTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(telemetry, "enabled", True),
             patch.object(youtube_retry, "sleep"),
+            patch.object(youtube_retry, "gate", youtube_retry.Gate()),
             patch.object(queue, "cookie_files_for_url", return_value=[jar]),
             patch.object(queue.yt_dlp, "YoutubeDL") as ctor,
         ):

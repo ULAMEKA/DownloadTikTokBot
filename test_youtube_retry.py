@@ -3,13 +3,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from services import queue as q, inline_preview as preview
+from services import queue as q, inline_preview as preview, youtube_retry as yt
 
 URL = "https://www.youtube.com/shorts/abcdefghijk"
 
 
 class RetryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(yt, "gate", yt.Gate()))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.jar = Path(tmp.name) / "youtube.cookies.txt"
@@ -80,7 +81,7 @@ class RetryTests(unittest.TestCase):
                 post = q._download_post(URL, Path(root))
                 self.assertEqual(len(post.files), 1)
                 self.assertEqual(post.files[0].read_bytes(), b"test")
-            self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 2])
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 5])
 
     def test_other_platform_unchanged(self):
         self.files.return_value = []
@@ -91,3 +92,20 @@ class RetryTests(unittest.TestCase):
                 q._ydl_download("https://vimeo.com/123", "unused")
             self.assertEqual(extract.call_count, 1)
             self.assertEqual(ctor.call_args.args[0]["retries"], 5)
+
+    def test_spacing_pause_and_recovery(self):
+        with patch.object(yt, "monotonic", return_value=100) as now, patch.object(yt, "sleep") as wait:
+            yt.run(lambda: True)
+            now.return_value = 102
+            yt.run(lambda: True)
+            wait.assert_called_once_with(3)
+            def denied():
+                raise q.yt_dlp.utils.DownloadError("Sign in")
+
+            for _ in range(3):
+                with self.assertRaises(q.yt_dlp.utils.DownloadError):
+                    yt.run(denied)
+            with self.assertRaises(yt.Busy):
+                yt.run(lambda: self.fail("sent request during pause"))
+            now.return_value += 301
+            self.assertTrue(yt.run(lambda: True))
