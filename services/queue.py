@@ -770,7 +770,27 @@ def require_fast_h264_format(inspection: MediaInspection) -> str:
     raise NoFastH264FormatError("Источник не содержит совместимый H.264/AAC поток")
 
 
-def _extract_ydl(url, options, *, download, preview=False):
+def _youtube_resolution(item):
+    if not isinstance(item, dict) or not _has_video(item) or item.get("has_drm"):
+        return 0
+    return min(_to_int(item.get("width")) or 0, _to_int(item.get("height")) or 0)
+
+
+def youtube_qualities(formats):
+    return sorted({size for item in formats if (size := _youtube_resolution(item)) > 0}, reverse=True)
+
+
+def youtube_formats(formats, quality):
+    """Keep the chosen video tier and all standalone audio tracks for yt-dlp."""
+    if quality is None:
+        quality = next((size for size in youtube_qualities(formats) if size <= 720), None)
+    if not quality or not any(_youtube_resolution(item) == quality for item in formats):
+        return []
+    return [item for item in formats if _youtube_resolution(item) == quality
+            or (not _has_video(item) and _has_audio(item))]
+
+
+def _extract_ydl(url, options, *, download, preview=False, youtube_video=False, quality=None):
     youtube = analytics.platform_for(url) == "youtube"
     if youtube:
         options = dict(options, retries=0, fragment_retries=0, extractor_retries=0,
@@ -779,6 +799,16 @@ def _extract_ydl(url, options, *, download, preview=False):
     def extract(cookie_file=None):
         opts = dict(options, cookiefile=str(cookie_file)) if cookie_file else options
         with (nullcontext() if preview or youtube else _ydl_lock), yt_dlp.YoutubeDL(opts) as ydl:
+            if youtube and youtube_video:
+                select = ydl.format_selector
+
+                def select_quality(context):
+                    formats = youtube_formats(context["formats"], quality)
+                    if not formats:
+                        return []
+                    return select({**context, "formats": formats})
+
+                ydl.format_selector = select_quality
             info = ydl.extract_info(url, download=download)
             if download:
                 return info
@@ -1838,7 +1868,7 @@ def _convert_download(
     subprocess.run(command, check=True, capture_output=True, timeout=300 if input_options else None)
 
 
-def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
+def _download_post_ytdlp(url: str, directory: Path, quality: int | None = None) -> DownloadedPost:
     directory.mkdir()
 
     def reject_live(info: dict, *, incomplete: bool = False) -> str | None:
@@ -1860,7 +1890,7 @@ def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
             }
             info = None
             try:
-                info = _extract_ydl(url, options, download=True)
+                info = _extract_ydl(url, options, download=True, youtube_video=True, quality=quality)
             except yt_dlp.utils.DownloadError:
                 if analytics.platform_for(url) == "youtube":
                     raise
@@ -1891,7 +1921,7 @@ def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
     return DownloadedPost()
 
 
-def _download_post(url: str, directory: Path) -> DownloadedPost:
+def _download_post(url: str, directory: Path, quality: int | None = None) -> DownloadedPost:
     if is_threads_url(url):
         return download_threads_post(url, directory)
 
@@ -1903,7 +1933,7 @@ def _download_post(url: str, directory: Path) -> DownloadedPost:
         or parts.path.startswith(("/reel/", "/watch", "/i/spaces/"))
     )
     if prefers_video:
-        post = _download_post_ytdlp(url, directory / "video")
+        post = _download_post_ytdlp(url, directory / "video", quality)
         if post.files:
             return post
 
@@ -1928,7 +1958,7 @@ def _first_post_audio(files: tuple[Path, ...]) -> Path | None:
     )
 
 
-def _prepare_post_file(path: Path) -> tuple[str, Path]:
+def _prepare_post_file(path: Path, *, preserve_size=False) -> tuple[str, Path]:
     suffix = path.suffix.lower()
     size = path.stat().st_size
     if suffix in PHOTO_EXTENSIONS:
@@ -2001,8 +2031,9 @@ def _prepare_post_file(path: Path) -> tuple[str, Path]:
             else:
                 command.extend((
                     "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    "-vf", "scale=w='min(iw,1920)':h='min(ih,1920)':"
-                    "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+                    "-vf", ("scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1" if preserve_size else
+                            "scale=w='min(iw,1920)':h='min(ih,1920)':"
+                            "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"),
                 ))
                 if shrink_for_cloud:
                     bitrate = max(100_000, int(MAX_POST_FILE_BYTES * 7 / probe.duration) - 128_000)
@@ -2085,8 +2116,8 @@ def _split_video(
     raise VideoSplitError(attempts=attempt)
 
 
-def _prepare_post_attachment(path: Path, work_dir: Path) -> list[tuple[str, Path]]:
-    kind, prepared = _prepare_post_file(path)
+def _prepare_post_attachment(path: Path, work_dir: Path, *, preserve_size=False) -> list[tuple[str, Path]]:
+    kind, prepared = _prepare_post_file(path, preserve_size=preserve_size)
     if LOCAL_BOT_API_URL and kind == "video":
         size = prepared.stat().st_size
         if _source_video_too_large(size):
@@ -4406,7 +4437,15 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
         with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix=f"{job.filename}_parts_") as directory:
             work_dir = Path(directory)
             started = time.monotonic()
-            post = await asyncio.to_thread(_download_post, source_url, work_dir)
+            selected = None
+            if (not inline_id and not str(chat_id).startswith("-")
+                    and analytics.platform_for(source_url) == "youtube"
+                    and re.fullmatch(r"yt:[1-9][0-9]{1,4}", job.format_id or "")):
+                selected = int(job.format_id[3:])
+            if selected:
+                post = await asyncio.to_thread(_download_post, source_url, work_dir, selected)
+            else:
+                post = await asyncio.to_thread(_download_post, source_url, work_dir)
             telemetry.stage("download", round((time.monotonic() - started) * 1000))
             started = time.monotonic()
             files = []
@@ -4414,7 +4453,7 @@ async def _process_post_job(bot: Bot, job: QueueJob) -> None:
             oversized = False
             for path in post.files:
                 try:
-                    files.extend(await asyncio.to_thread(_prepare_post_attachment, path, work_dir))
+                    files.extend(await asyncio.to_thread(_prepare_post_attachment, path, work_dir, preserve_size=bool(selected)))
                 except VideoTooLargeError:
                     skipped += 1
                     oversized = True

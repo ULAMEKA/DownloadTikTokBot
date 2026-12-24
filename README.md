@@ -163,6 +163,10 @@ YouTube, VK Видео, Pinterest, Bluesky и треки
 SoundCloud. В зависимости от публикации бот извлекает ролики, фото, GIF,
 аудио, доступные файлы и текст постов X и Threads.
 
+В личке после выбора режима загрузки видео YouTube или Shorts бот показывает
+доступные разрешения. В группах, inline и при конвертации он выбирает 720p
+по короткой стороне или ближайшее доступное разрешение ниже 720p.
+
 Для YouTube и Shorts бот выполняет одну операцию за раз на процесс. При временной
 ошибке загрузки бот делает до четырёх попыток без авторизации, затем до четырёх
 с первым доступным файлом cookies (`youtube.cookies.txt` в `MEDIA_COOKIES_DIR`).
@@ -429,6 +433,10 @@ Supported sources include TikTok, Instagram, X (Twitter), Threads, YouTube,
 VK Video, Pinterest, Bluesky, and SoundCloud tracks.
 Depending on the post, the bot can extract videos, photos, GIFs, audio,
 available files, and the text of X and Threads posts.
+
+Private YouTube and Shorts video downloads offer the available resolutions.
+Groups, inline downloads and conversions use 720p on the shorter side or
+the highest available resolution below 720p.
 
 YouTube and Shorts share one operation per process. Downloads retry transient
 errors with up to four anonymous attempts, then up to four attempts with the

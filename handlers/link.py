@@ -28,6 +28,7 @@ from services.queue import (
     enqueue_download,
     hold_placeholder,
     inspect_media,
+    youtube_qualities,
     move_info_snapshot,
     release_placeholder,
     show_music_request_page,
@@ -54,6 +55,8 @@ class PendingDownload:
     url: str
     mode: str | None = None
     snapshot_path: Path | None = None
+    qualities: tuple[int, ...] = ()
+    quality: int | None = None
 
 
 _pending: dict[str, PendingDownload] = {}
@@ -165,7 +168,7 @@ async def _start_pending_download(
         chat_id=str(callback.from_user.id),
         filename=str(uuid.uuid4()),
         tiktok_link=pending.url,
-        format_id=None,
+        format_id=f"yt:{pending.quality}" if pending.quality else None,
         inline_message_id=f"direct:{pending.mode}" if pending.mode != "normal" else None,
     )
     try:
@@ -297,6 +300,48 @@ async def handle_video_link_private(message: Message):
     )
 
 
+async def _show_youtube_qualities(message, pending):
+    await message.edit_text("Проверяю доступное качество…")
+    try:
+        inspection = await asyncio.to_thread(inspect_media, pending.url)
+        pending.qualities = tuple(youtube_qualities(inspection.info.get("formats") or []))
+    except Exception:
+        logging.warning("Не удалось получить качество YouTube")
+        await message.edit_text(DOWNLOAD_ERROR)
+        return
+    if not pending.qualities or inspection.info.get("is_live"):
+        await message.edit_text(DOWNLOAD_ERROR)
+        return
+    token = uuid.uuid4().hex
+    buttons = [InlineKeyboardButton(text=f"{size}p", callback_data=f"ytq:{size}:{token}")
+               for size in pending.qualities]
+    _store_pending(token, pending)
+    try:
+        await message.edit_text("Выбери качество видео", reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[buttons[i:i + 3] for i in range(0, len(buttons), 3)],
+        ))
+    except Exception:
+        _drop_pending(token, cleanup_snapshot=True)
+        raise
+
+
+@link.callback_query(F.data.startswith("ytq:"))
+async def handle_youtube_quality(callback: CallbackQuery, session: AsyncSession):
+    _, _, choice = (callback.data or "").partition(":")
+    size, _, token = choice.partition(":")
+    pending = _pending.get(token)
+    if not pending or pending.user_id != callback.from_user.id or size not in map(str, pending.qualities):
+        await callback.answer(DOWNLOAD_ERROR, show_alert=True)
+        return
+    if reason := settings.blocked("youtube"):
+        await callback.answer(reason, show_alert=True)
+        return
+    _take_pending(token)
+    pending.quality = int(size)
+    await callback.answer()
+    await _start_pending_download(callback, session, token, pending, callback_answered=True)
+
+
 @link.callback_query(F.data.startswith("download:"))
 async def handle_download_option(callback: CallbackQuery, session: AsyncSession, bot: Bot):
     if callback.data is None:
@@ -328,6 +373,9 @@ async def handle_download_option(callback: CallbackQuery, session: AsyncSession,
 
     await callback.answer()
     pending.mode = mode
+    if mode not in CONVERTED_DOWNLOAD_MODES and analytics.platform_for(pending.url) == "youtube":
+        await _show_youtube_qualities(callback.message, pending)
+        return
     if mode in CONVERTED_DOWNLOAD_MODES or uses_post_downloader(pending.url):
         await _start_pending_download(
             callback, session, token, pending, callback_answered=True,
