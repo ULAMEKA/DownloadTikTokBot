@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import groupby
@@ -105,6 +105,7 @@ DEFAULT_FORMAT = "bestvideo*+bestaudio/best"
 VIDEO_NOTE_MODE = "video_note"
 AUDIO_ONLY_MODE = "audio"
 CONVERTED_DOWNLOAD_MODES = (VIDEO_NOTE_MODE, AUDIO_ONLY_MODE)
+INLINE_CONVERSION_PREFIX = "inline_convert:"
 VIDEO_NOTE_MAX_SECONDS = 60
 VIDEO_NOTE_SIZE = 384
 MAX_MEDIA_GROUP_PARTS = 10
@@ -229,6 +230,15 @@ class QueueJob:
     def direct_mode(self) -> str | None:
         if self.inline_message_id and self.inline_message_id.startswith("direct:"):
             return self.inline_message_id.removeprefix("direct:")
+        return None
+
+    @property
+    def inline_conversion(self) -> tuple[str, str] | None:
+        value = self.inline_message_id or ""
+        if value.startswith(INLINE_CONVERSION_PREFIX):
+            mode, _, inline_id = value.removeprefix(INLINE_CONVERSION_PREFIX).partition(":")
+            if mode in CONVERTED_DOWNLOAD_MODES and inline_id:
+                return mode, inline_id
         return None
 
     @property
@@ -761,12 +771,19 @@ def require_fast_h264_format(inspection: MediaInspection) -> str:
     raise NoFastH264FormatError("Источник не содержит совместимый H.264/AAC поток")
 
 
-def inspect_media(url: str) -> MediaInspection:
+def inspect_media(url: str, *, preview: bool = False) -> MediaInspection:
     last_error: Exception | None = None
     with _ydl_option_variants(url) as variants:
         for index, opts in enumerate(variants):
             try:
-                with _ydl_lock, yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+                if preview:
+                    # The download worker can hold its lock for an entire video.
+                    # Preview uses its own yt-dlp instance and temporary cookie file.
+                    opts = {
+                        **opts, "socket_timeout": 3, "retries": 0,
+                        "extractor_retries": 0, "playlist_items": f"1:{MAX_POST_ATTACHMENTS}",
+                    }
+                with (nullcontext() if preview else _ydl_lock), yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
                     info = ydl.extract_info(url, download=False)
                     if not isinstance(info, dict):
                         raise MediaPreparationError("yt-dlp не вернул метаданные")
@@ -1744,6 +1761,7 @@ def _download_media(
 def _convert_download(
     source: Path, output: Path, *, audio_only: bool,
     input_options: tuple[str, ...] = (), probe: MediaProbe | None = None,
+    circle_mask: bool = False,
 ) -> None:
     command = [FFMPEG_EXE, "-loglevel", "error", "-y", *input_options, "-i", str(source)]
     if audio_only:
@@ -1751,13 +1769,29 @@ def _convert_download(
             raise MissingAudioError
         command.extend(("-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "128k"))
     else:
+        square = (
+            "crop='min(iw,ih/sar)':'min(ih,iw*sar)',"
+            f"scale={VIDEO_NOTE_SIZE}:{VIDEO_NOTE_SIZE},setsar=1,fps=30"
+        )
+        if circle_mask:
+            size = f"{VIDEO_NOTE_SIZE}x{VIDEO_NOTE_SIZE}"
+            # Compute the antialiased edge once, then reuse the same mask for every frame.
+            command.extend((
+                "-filter_complex",
+                f"[0:V:0]{square}[square];"
+                f"nullsrc=s={size}:r=30,trim=end_frame=1,format=gray,"
+                "geq=lum='clip(255*(W/2-hypot(X-(W-1)/2,Y-(H-1)/2)),0,255)',"
+                "loop=loop=-1:size=1,setpts=N/(30*TB)[mask];"
+                "[square][mask]alphamerge=shortest=1[circle];"
+                f"color=black:s={size}:r=30[background];"
+                "[background][circle]overlay=shortest=1[video]",
+                "-map", "[video]",
+            ))
+        else:
+            command.extend(("-map", "0:V:0", "-vf", square))
         command.extend((
-            "-map", "0:V:0", "-map", "0:a:0?",
+            "-map", "0:a:0?",
             "-t", str(VIDEO_NOTE_MAX_SECONDS),
-            "-vf", (
-                "crop='min(iw,ih/sar)':'min(ih,iw*sar)',"
-                f"scale={VIDEO_NOTE_SIZE}:{VIDEO_NOTE_SIZE},setsar=1,fps=30"
-            ),
             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-maxrate", "2M", "-bufsize", "4M",
             "-c:a", "aac", "-b:a", "96k", "-af", "apad", "-shortest",
@@ -4092,8 +4126,10 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
         await _discard_job(job.id)
         return
 
-    mode = job.direct_mode
+    inline_conversion = job.inline_conversion
+    mode, inline_id = inline_conversion if inline_conversion else (job.direct_mode, None)
     audio_only = mode == AUDIO_ONLY_MODE
+    circle_mask = bool(inline_id) and not audio_only
     metrics = JobStageMetrics(job_id=job.id)
     queue_wait_ms = _queue_wait_ms(job.enqueued_at)
     placeholder_id = (
@@ -4129,7 +4165,9 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                                 raise MediaPreparationError("Публикация не содержит видео")
                     with metrics.stage("prepare"):
                         metrics.preparation_mode = mode
-                        await asyncio.to_thread(_convert_download, source, output, audio_only=audio_only)
+                        await asyncio.to_thread(
+                            _convert_download, source, output, audio_only=audio_only, circle_mask=circle_mask,
+                        )
             else:
                 with metrics.stage("download"):
                     await asyncio.to_thread(
@@ -4154,7 +4192,9 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                         raise VideoTooLargeError
                 with metrics.stage("prepare"):
                     metrics.preparation_mode = mode
-                    await asyncio.to_thread(_convert_download, source, output, audio_only=audio_only)
+                    await asyncio.to_thread(
+                        _convert_download, source, output, audio_only=audio_only, circle_mask=circle_mask,
+                    )
 
             if output.stat().st_size > MAX_TELEGRAM_PART_BYTES:
                 raise ConvertedMediaTooLargeError
@@ -4163,7 +4203,14 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                 if placeholder_id:
                     ready_at = _placeholder_ready_at.get((job.chat_id, placeholder_id), 0)
                     await asyncio.sleep(max(0, ready_at - loop.time()))
-                if audio_only:
+                if inline_id:
+                    if not STORAGE_CHAT_ID:
+                        raise MediaPreparationError("Для inline-конвертации требуется канал-хранилище")
+                    await _deliver_inline_post(
+                        bot, inline_id, [("audio" if audio_only else "video", output)],
+                        source_link(job.tiktok_link), False, job.tiktok_link,
+                    )
+                elif audio_only:
                     await bot.send_audio(
                         chat_id=job.chat_id,
                         audio=FSInputFile(output, filename="audio.mp3"),
@@ -4199,7 +4246,7 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
 
         with metrics.stage("delivery"):
             await _show_download_error(
-                bot, job.chat_id, None, placeholder_id, error_text, job.tiktok_link,
+                bot, job.chat_id, inline_id, placeholder_id, error_text, job.tiktok_link,
             )
         await _discard_job(job.id)
     finally:
@@ -4410,7 +4457,7 @@ async def process_queue(bot: Bot) -> None:
                         job,
                         job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
                     )
-                elif job.direct_mode in CONVERTED_DOWNLOAD_MODES:
+                elif job.direct_mode in CONVERTED_DOWNLOAD_MODES or job.inline_conversion:
                     await _process_converted_download(bot, job)
                 elif job.tiktok_link and uses_post_downloader(job.tiktok_link):
                     await _process_post_job(bot, job)

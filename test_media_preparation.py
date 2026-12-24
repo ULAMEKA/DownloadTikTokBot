@@ -152,6 +152,113 @@ class MediaPreparationTests(unittest.TestCase):
 
 @unittest.skipUnless(Path(FFMPEG_EXE).is_file(), "FFmpeg is required")
 class ConvertedDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inline_circle_delivers_masked_video_with_sixty_second_limit(self):
+        source_url = "https://www.tiktok.com/@a/video/123"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "white.mp4"
+            work = root / "downloads"
+            work.mkdir()
+            await asyncio.to_thread(
+                subprocess.run,
+                [FFMPEG_EXE, "-v", "error", "-f", "lavfi", "-i", "color=white:size=160x90:rate=6",
+                 "-t", "61", "-an", "-threads", "1", "-c:v", "libx264", str(source)],
+                check=True, capture_output=True,
+            )
+
+            def download(_url, _template, target, _format_id, _metrics):
+                target.write_bytes(source.read_bytes())
+
+            async def upload(**options):
+                path = Path(options["video"].path)
+                probe = await asyncio.to_thread(queue._probe_media, path)
+                self.assertEqual((probe.width, probe.height, probe.video_codec), (384, 384, "h264"))
+                self.assertAlmostEqual(probe.duration, 60, places=1)
+                frame = subprocess.check_output([
+                    FFMPEG_EXE, "-v", "error", "-ss", "59", "-i", str(path),
+                    "-frames:v", "1", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+                ])
+                self.assertEqual(len(frame), 384 * 384)
+                self.assertLess(frame[0], 16)
+                self.assertGreater(frame[192 * 384 + 192], 230)
+                return SimpleNamespace(video=SimpleNamespace(file_id="stored-video"), message_id=9)
+
+            bot = SimpleNamespace(
+                send_video=AsyncMock(side_effect=upload),
+                send_video_note=AsyncMock(),
+                edit_message_media=AsyncMock(),
+                delete_message=AsyncMock(),
+            )
+            job = queue.QueueJob(
+                1, "42", "42", "download", source_url, None, None,
+                f"{queue.INLINE_CONVERSION_PREFIX}{queue.VIDEO_NOTE_MODE}:inline:id", None,
+            )
+            get_job = AsyncMock(side_effect=[job, asyncio.CancelledError()])
+            with (
+                patch.object(queue, "VIDEO_DIR", work),
+                patch.object(queue, "STORAGE_CHAT_ID", "-1001"),
+                patch.object(queue, "_download_media", side_effect=download),
+                patch.object(queue, "_wait_for_next_job", get_job),
+                patch.object(queue, "_discard_job", new_callable=AsyncMock) as discard,
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await queue.process_queue(bot)
+
+            discard.assert_awaited_once_with(job.id)
+            bot.send_video_note.assert_not_awaited()
+            bot.edit_message_media.assert_awaited_once()
+            options = bot.edit_message_media.await_args.kwargs
+            self.assertEqual(options["inline_message_id"], "inline:id")
+            self.assertEqual(options["media"].media, "stored-video")
+            bot.delete_message.assert_awaited_once_with(chat_id="-1001", message_id=9)
+            self.assertEqual(list(work.iterdir()), [])
+
+    async def test_inline_audio_edits_the_selected_message_with_mp3(self):
+        source_url = "https://www.tiktok.com/@a/video/123"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "silent.m4a"
+            work = root / "downloads"
+            work.mkdir()
+            await asyncio.to_thread(
+                subprocess.run,
+                [FFMPEG_EXE, "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+                 "-t", "1", "-c:a", "aac", str(source)],
+                check=True, capture_output=True,
+            )
+
+            def download(_url, _template, target, _format_id, _metrics):
+                target.write_bytes(source.read_bytes())
+
+            async def upload(**options):
+                probe = await asyncio.to_thread(queue._probe_media, Path(options["audio"].path))
+                self.assertEqual((probe.has_video, probe.audio_codec), (False, "mp3"))
+                return SimpleNamespace(audio=SimpleNamespace(file_id="stored-audio"), message_id=10)
+
+            bot = SimpleNamespace(
+                send_audio=AsyncMock(side_effect=upload),
+                edit_message_media=AsyncMock(),
+                delete_message=AsyncMock(),
+            )
+            job = queue.QueueJob(
+                1, "42", "42", "download", source_url, None, None,
+                f"{queue.INLINE_CONVERSION_PREFIX}{queue.AUDIO_ONLY_MODE}:inline:id", None,
+            )
+            with (
+                patch.object(queue, "VIDEO_DIR", work),
+                patch.object(queue, "STORAGE_CHAT_ID", "-1001"),
+                patch.object(queue, "_download_media", side_effect=download),
+                patch.object(queue, "_discard_job", new_callable=AsyncMock) as discard,
+            ):
+                await queue._process_converted_download(bot, job)
+
+            discard.assert_awaited_once_with(job.id)
+            options = bot.edit_message_media.await_args.kwargs
+            self.assertEqual(options["inline_message_id"], "inline:id")
+            self.assertEqual(options["media"].media, "stored-audio")
+            bot.delete_message.assert_awaited_once_with(chat_id="-1001", message_id=10)
+            self.assertEqual(list(work.iterdir()), [])
+
     async def test_queue_delivers_each_converted_format_and_cleans_up(self):
         source_url = "https://www.tiktok.com/@a/video/123"
         with tempfile.TemporaryDirectory() as directory:

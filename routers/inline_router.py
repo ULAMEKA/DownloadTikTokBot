@@ -20,8 +20,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.models import DownloadQueue, MusicRequest
 from caption import source_link
 from promo import AD_PLACEHOLDER_ANIMATION_FILE_ID, loading_placeholder_caption
+from services.inline_preview import PreviewStatus, check_inline_preview, thumbnail_url
+from services.media_cache import find_cached_video
+from services.post_media import PostPreview
 from services.queue import (
+    AUDIO_ONLY_MODE,
+    INLINE_CONVERSION_PREFIX,
     QUEUE_LIMIT_MESSAGE,
+    STORAGE_CHAT_ID,
+    VIDEO_NOTE_MAX_SECONDS,
+    VIDEO_NOTE_MODE,
     enqueue_download,
     hold_inline_placeholder,
     music_button_markup,
@@ -41,6 +49,9 @@ inline_router = Router()
 
 INLINE_EMPTY_QUERY_HINT = "Вставьте ссылку на публикацию или ролик"
 INLINE_UNSUPPORTED_HINT = "Эту ссылку не удаётся загрузить."
+INLINE_UNAVAILABLE_HINT = "Не удалось загрузить видео или публикацию."
+INLINE_RETRY_HINT = "Не удалось проверить ссылку. Попробуйте ещё раз."
+_CONVERSION_RESULTS = {"download_circle": VIDEO_NOTE_MODE, "download_audio": AUDIO_ONLY_MODE}
 
 
 async def _canonical_url(text: str) -> str | None:
@@ -63,11 +74,14 @@ def _inline_result(
     description: str,
     caption: str,
     markup: InlineKeyboardMarkup,
+    *,
+    thumbnail: str | None = None,
 ):
     return InlineQueryResultArticle(
         id=result_id,
         title=title,
         description=description,
+        thumbnail_url=thumbnail,
         input_message_content=InputTextMessageContent(
             message_text=caption,
             parse_mode="HTML",
@@ -121,8 +135,17 @@ async def _render_inline_download_error(
         pass
 
 
+async def _answer_inline_hint(query: InlineQuery, hint: str, *, cache_time: int = 0) -> None:
+    await query.answer(
+        [],
+        cache_time=cache_time,
+        is_personal=True,
+        button=InlineQueryResultsButton(text=hint, start_parameter="inline_help"),
+    )
+
+
 @inline_router.inline_query()
-async def handle_inline_query(query: InlineQuery):
+async def handle_inline_query(query: InlineQuery, session: AsyncSession):
     text = query.query.strip()
 
     url = find_video_url(text)
@@ -132,25 +155,46 @@ async def handle_inline_query(query: InlineQuery):
             hint = INLINE_EMPTY_QUERY_HINT
         else:
             hint = INLINE_UNSUPPORTED_HINT
-        await query.answer(
-            [],
-            cache_time=5,
-            button=InlineQueryResultsButton(text=hint, start_parameter="inline_help"),
-        )
+        await _answer_inline_hint(query, hint, cache_time=5)
         return
 
+    preview = await check_inline_preview(url)
+    if isinstance(preview, PreviewStatus) and not uses_post_downloader(url):
+        cached = await find_cached_video(session, url)
+        if cached is not None:
+            preview = PostPreview(description=cached.description)
+    if isinstance(preview, PreviewStatus):
+        hint = INLINE_RETRY_HINT if preview is PreviewStatus.RETRY else INLINE_UNAVAILABLE_HINT
+        await _answer_inline_hint(query, hint)
+        return
+
+    description = " ".join((preview.description or "").split())
+    if len(description) > 160:
+        description = description[:159].rstrip() + "…"
     caption = loading_placeholder_caption()
     markup = _placeholder_markup()
-    await query.answer(
-        results=[
-            _inline_result("download", "📤 Отправить", "Отправить материал с описанием", caption, markup),
-            _inline_result("download_spoiler", "🙈 Отправить под спойлером", "Скрыть фото или видео до нажатия", caption, markup),
-            _inline_result("download_no_description", "🧹 Без описания", "Отправить материал без описания", caption, markup),
-            _inline_result("download_no_description_spoiler", "🙈 Без описания, под спойлером", "Скрыть фото или видео до нажатия", caption, markup),
-            _inline_result("recognize_music", "🎵 Распознать музыку", "Показать список треков текстом", "🎵 Подготавливаю распознавание…", markup),
-        ],
-        cache_time=0,
-    )
+    results = [
+        _inline_result(
+            "download", "📤 Отправить", description or "Отправить материал с описанием",
+            caption, markup, thumbnail=thumbnail_url(preview.thumbnail_url),
+        ),
+        _inline_result("download_spoiler", "🙈 Отправить под спойлером", "Скрыть фото или видео до нажатия", caption, markup),
+        _inline_result("download_no_description", "🧹 Без описания", "Отправить материал без описания", caption, markup),
+        _inline_result("download_no_description_spoiler", "🙈 Без описания, под спойлером", "Скрыть фото или видео до нажатия", caption, markup),
+        _inline_result("recognize_music", "🎵 Распознать музыку", "Показать список треков текстом", "🎵 Подготавливаю распознавание…", markup),
+    ]
+    if STORAGE_CHAT_ID:
+        if preview.has_video:
+            results.append(_inline_result(
+                "download_circle", "Отправить как кружок",
+                f"Видео с круглой маской · до {VIDEO_NOTE_MAX_SECONDS} с", "⏳ Готовлю видео…", markup,
+            ))
+        if preview.has_audio:
+            results.append(_inline_result(
+                "download_audio", "Только звук · MP3",
+                "Отправить аудиодорожку в этот чат", "⏳ Готовлю аудиодорожку…", markup,
+            ))
+    await query.answer(results=results, cache_time=10, is_personal=True)
 
 
 @inline_router.chosen_inline_result(
@@ -257,6 +301,35 @@ async def chosen_download(result: ChosenInlineResult, session: AsyncSession, bot
                 )
             except (TelegramBadRequest, TelegramForbiddenError):
                 pass
+
+
+@inline_router.chosen_inline_result(F.result_id.in_(_CONVERSION_RESULTS))
+async def chosen_conversion(result: ChosenInlineResult, session: AsyncSession, bot: Bot):
+    if not result.inline_message_id:
+        return
+    url = await _canonical_url(result.query)
+    if url is None:
+        return
+    if not STORAGE_CHAT_ID:
+        await _render_inline_download_error(bot, result, url, "Этот формат пока недоступен.")
+        return
+
+    mode = _CONVERSION_RESULTS[result.result_id]
+    user_id = str(result.from_user.id)
+    item = DownloadQueue(
+        chat_id=user_id,
+        filename=str(uuid.uuid4()),
+        tiktok_link=url,
+        inline_message_id=f"{INLINE_CONVERSION_PREFIX}{mode}:{result.inline_message_id}",
+    )
+    try:
+        queued = await enqueue_download(session, item, user_id)
+    except Exception:
+        logging.exception("Не удалось поставить inline-конвертацию в очередь")
+        await _render_inline_download_error(bot, result, url, "❌ Не удалось подготовить файл.")
+        return
+    if not queued:
+        await _render_inline_download_error(bot, result, url, QUEUE_LIMIT_MESSAGE)
 
 
 @inline_router.chosen_inline_result(F.result_id == "recognize_music")

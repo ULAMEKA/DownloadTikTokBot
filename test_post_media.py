@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.types import InputMediaPhoto, InputMediaVideo
+from gallery_dl.extractor.message import Message as GalleryMessage
 
 from handlers import link
 from services import post_media, queue
@@ -26,6 +27,45 @@ def _response(body: bytes, mime: str):
 
 
 class PostExtractionTests(unittest.TestCase):
+    def test_threads_preview_fetches_only_post_metadata_and_uses_video_cover(self):
+        image = "https://scontent.cdninstagram.com/target.jpg?key=1"
+        post = {
+            "code": "target",
+            "caption": {"text": "Caption"},
+            "video_versions": [{"url": "https://video.fbcdn.net/target.mp4"}],
+            "image_versions2": {"candidates": [{"url": image}]},
+        }
+        html = f'<script type="application/json">{json.dumps(post)}</script>'
+        with patch.object(post_media.requests, "Session") as session_type:
+            session = session_type.return_value.__enter__.return_value
+            session.get.return_value = _response(html.encode(), "text/html")
+            preview = post_media.inspect_threads_post(THREADS_URL)
+        self.assertEqual(preview, post_media.PostPreview("Caption", image, has_audio=True, has_video=True))
+        self.assertEqual([call.args[0] for call in session.get.call_args_list], [THREADS_URL])
+
+    def test_gallery_preview_only_reads_metadata_and_keeps_description_and_cover(self):
+        image = "https://cdn.example.com/cover.jpg"
+        messages = [
+            [GalleryMessage.Directory, {"content": "Post text", "count": 1}],
+            [GalleryMessage.Url, "https://cdn.example.com/video.mp4", {
+                "extension": "mp4", "display_url": image,
+            }],
+        ]
+        with patch.object(post_media.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(messages).encode()
+            preview = post_media.inspect_gallery_post(X_URL, as_post=True)
+        self.assertEqual(preview, post_media.PostPreview("Post text", image, has_audio=True, has_video=True))
+        self.assertIn("--resolve-json", run.call_args.args[0])
+
+    def test_gallery_should_not_treat_a_cover_as_a_downloadable_video(self):
+        messages = [
+            [GalleryMessage.Url, "https://cdn.example.com/cover.jpg", {"type": "cover", "extension": "jpg"}],
+        ]
+        with patch.object(post_media.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(messages).encode()
+            preview = post_media.inspect_gallery_post("https://www.tiktok.com/@user/video/123", as_post=False)
+        self.assertIsNone(preview)
+
     def test_threads_downloads_only_target_carousel_in_order(self):
         image = "https://scontent.cdninstagram.com/target.jpg?key=1&hash=2"
         video = "https://video.fbcdn.net/target.mp4?token=3"

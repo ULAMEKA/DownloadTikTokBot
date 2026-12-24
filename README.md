@@ -152,8 +152,10 @@ TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
   видеокружок и отдельная аудиодорожка.
 - **Группа:** отправьте ссылку. Бот загрузит доступные материалы публикации.
   Фото и видео из одной публикации отправляются альбомом.
-- **Inline-режим:** в любом чате введите `@dwlttbot <ссылка>` и выберите обычную
-  отправку или отправку под спойлером.
+- **Inline-режим:** в любом чате введите `@dwlttbot <ссылка>`. Бот проверит
+  доступность ссылки и покажет превью. Для подходящих источников с настроенным
+  хранилищем доступны «Отправить как кружок» (MP4 с круглой маской, до 60 секунд)
+  и «Только звук · MP3».
 
 Поддерживаются отдельные публикации TikTok, Instagram, X (Twitter), Threads,
 YouTube, Facebook, Reddit, VK Видео, Pinterest, Bluesky, Vimeo и треки
@@ -362,8 +364,9 @@ the source and the parts.
   be sent as Telegram video notes or separate audio tracks.
 - **Group:** send a link to download the post's available attachments. Photos
   and videos from the same post are sent as an album.
-- **Inline mode:** type `@dwlttbot <link>` in any chat and choose normal, no
-  description, spoiler, or no-description spoiler delivery.
+- **Inline mode:** type `@dwlttbot <link>` in any chat to check availability
+  and see a preview. With a storage channel configured, compatible sources
+  offer circular-mask MP4 (up to 60 seconds) and audio-only MP3 delivery.
 
 Supported sources include TikTok, Instagram, X (Twitter), Threads, YouTube,
 Facebook, Reddit, VK Video, Pinterest, Bluesky, Vimeo, and SoundCloud tracks.
