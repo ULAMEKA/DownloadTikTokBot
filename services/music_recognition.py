@@ -11,9 +11,8 @@ from pathlib import Path
 from time import monotonic
 
 from aiohttp import ClientError
+from services.music_clips import Clip, MAX_SECONDS, NOTICES, TOO_LONG
 
-MAX_SECONDS = 7 * 60
-TOO_LONG = "🎵 Распознавание доступно для записей до 7 минут. Пришлите фрагмент покороче."
 PARTIAL = "⚠️ Запись проверена не полностью. Часть треков могла не попасть в список."
 FAILED = "❌ Не удалось распознать музыку. Попробуйте ещё раз."
 WINDOW = 12
@@ -26,8 +25,8 @@ REQUEST_TIMEOUT = 15
 _results: dict[bytes, tuple[float, str]] = {}
 
 
-def cache_key(url: str, format_id: str | None) -> bytes:
-    return hashlib.sha256(f"{url}\0{format_id or ''}".encode()).digest()
+def cache_key(url: str, format_id: str | None, clip: Clip | None = None) -> bytes:
+    return hashlib.sha256(f"{url}\0{format_id or ''}\0{clip}".encode()).digest()
 
 
 def lookup(key: bytes) -> str | None:
@@ -39,7 +38,7 @@ def lookup(key: bytes) -> str | None:
 
 
 def remember(key: bytes, text: str | None) -> None:
-    if not text or text == TOO_LONG or text.endswith(PARTIAL):
+    if not text or text in NOTICES or text.endswith(PARTIAL):
         return
     if len(_results) >= 128:
         _results.pop(next(iter(_results)))
@@ -51,10 +50,12 @@ class TooLong(Exception):
 
 
 @asynccontextmanager
-async def _decoder(executable: str, source: Path, input_options: tuple[str, ...]):
+async def _decoder(executable: str, source: Path, input_options: tuple[str, ...], clip: Clip | None):
+    seek = ("-ss", str(clip.start)) if clip else ()
+    length = clip.end - clip.start if clip else MAX_SECONDS + 1
     process = await asyncio.create_subprocess_exec(
-        executable, "-nostdin", "-loglevel", "error", *input_options, "-i", str(source),
-        "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(RATE), "-t", str(MAX_SECONDS + 1),
+        executable, "-nostdin", "-loglevel", "error", *seek, *input_options, "-i", str(source),
+        "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(RATE), "-t", str(length),
         "-f", "s16le", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
     try:
@@ -131,7 +132,7 @@ class Scan:
         return False
 
 
-async def scan(executable: str, source: Path, input_options: tuple[str, ...], stage) -> Scan:
+async def scan(executable: str, source: Path, input_options: tuple[str, ...], stage, clip: Clip | None = None) -> Scan:
     from aiohttp_retry import ExponentialRetry
     from shazamio import HTTPClient, Shazam
 
@@ -141,7 +142,7 @@ async def scan(executable: str, source: Path, input_options: tuple[str, ...], st
     start = 0
     async with HTTPClient(retry_options=ExponentialRetry(attempts=1)) as http:
         client = Shazam(segment_duration_seconds=WINDOW, http_client=http)
-        async with _decoder(executable, source, input_options) as decoder:
+        async with _decoder(executable, source, input_options, clip) as decoder:
             while not result.stopped:
                 with stage("prepare"):
                     pcm = await _read(decoder.stdout)

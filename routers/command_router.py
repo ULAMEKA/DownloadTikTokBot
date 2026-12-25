@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from utils.messages import DOWNLOAD_ERROR
 from services import settings, analytics, telemetry
+from services import music_context, music_clips as clips
 from caption import source_link
 from db.models import MusicRequest
 from services.media_cache import (
@@ -68,6 +69,20 @@ async def start_handler(
     session: AsyncSession,
 ):
     payload = (message.text or "").partition(" ")[2].strip()
+    if payload.startswith("clip_"):
+        request = music_context.get(payload.removeprefix("clip_"))
+        if (message.chat.type != ChatType.PRIVATE or not message.from_user or not request
+                or not request.inline_message_id or request.user_id != str(message.from_user.id)
+                or request.music_tracks not in clips.NOTICES):
+            await message.answer("Ссылка устарела или предназначена другому пользователю.")
+            return
+        if reason := settings.blocked(analytics.platform_for(request.tiktok_link), music=True):
+            await message.answer(reason)
+            return
+        prompt = await message.answer(clips.PROMPT, parse_mode=ParseMode.HTML)
+        clips.bind(message.from_user.id, prompt,
+                   clips.Source(url=request.tiktok_link, format_id=request.format_id))
+        return
     if payload.startswith("album_"):
         token = payload.removeprefix("album_")
         if (message.chat.type != ChatType.PRIVATE or not message.from_user

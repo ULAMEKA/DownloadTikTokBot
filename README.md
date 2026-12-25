@@ -49,6 +49,12 @@ Telegram-бот на `aiogram` для загрузки видео из TikTok и
   6 секунд или изменением скорости на 5% для короткой записи. Полные списки треков
   по ссылкам хранятся в памяти до часа (128 записей). Вложения Telegram не кэшируются.
   В разделе «Функции» видны ошибки распознавания и число фрагментов без совпадений.
+- Для длинного видео или аудио ответьте на сообщение бота диапазоном времени,
+  например `12:30–18:45` или `1:02:00–1:09:00`. Отрывок может длиться до 7 минут
+  включительно. Подойдут дефис и тире. Ввести диапазон можно в течение 10 минут,
+  в inline-режиме кнопка открывает личный чат. Таймкоды отсчитываются от начала
+  исходной записи. Лимит размера исходного файла по-прежнему действует, так как
+  для доступа к отрывку может потребоваться скачать запись целиком.
 - Распознавание использует неофициальный ShazamIO, поэтому работает в режиме
   best effort: часть треков может не найтись, а сервис может быть временно недоступен.
 
@@ -330,6 +336,11 @@ Deno или совместимую версию Node.js в `PATH`.
   speed change for short clips. Only complete link matches are cached in memory
   for one hour (128 entries). Telegram uploads bypass this cache. The features
   report includes recognition errors and unmatched windows.
+- For longer audio or video, reply to the bot's prompt within 10 minutes with
+  a range such as `12:30–18:45` or `1:02:00–1:09:00` (up to 7 minutes inclusive).
+  Hyphens and dashes work. Inline requests open a private chat. Track timestamps
+  are relative to the original recording. Source file size limits still apply
+  since the full recording may need to be downloaded before seeking.
 - Recognition uses the unofficial ShazamIO client on a best-effort basis: some
   tracks may not be found and the service can be temporarily unavailable.
 
