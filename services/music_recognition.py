@@ -1,0 +1,153 @@
+"""One bounded audio stream per request. A single client sends fingerprints sequentially."""
+
+import asyncio
+import io
+import wave
+from collections import Counter
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from aiohttp import ClientError
+
+MAX_SECONDS = 7 * 60
+TOO_LONG = "🎵 Распознавание доступно для записей до 7 минут. Пришлите фрагмент покороче."
+PARTIAL = "⚠️ Запись проверена не полностью. Часть треков могла не попасть в список."
+FAILED = "❌ Не удалось распознать музыку. Попробуйте ещё раз."
+WINDOW = 12
+RATE = 16000
+WINDOW_BYTES = WINDOW * RATE * 2
+# AAC can decode a final padded frame beyond the container's stated duration.
+PADDING_BYTES = RATE * 2 // 10
+EXTRA_CHECKS = 2
+REQUEST_TIMEOUT = 15
+
+
+class TooLong(Exception):
+    pass
+
+
+@asynccontextmanager
+async def _decoder(executable: str, source: Path, input_options: tuple[str, ...]):
+    process = await asyncio.create_subprocess_exec(
+        executable, "-nostdin", "-loglevel", "error", *input_options, "-i", str(source),
+        "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(RATE), "-t", str(MAX_SECONDS + 1),
+        "-f", "s16le", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        yield process
+    finally:
+        # A writer blocked on a full stdout pipe must be killed and drained before wait().
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+        await process.communicate()
+
+
+async def _read(stream: asyncio.StreamReader) -> bytes:
+    try:
+        return await asyncio.wait_for(stream.readexactly(WINDOW_BYTES), timeout=30)
+    except asyncio.IncompleteReadError as end:
+        return end.partial
+
+
+def _wav(pcm: bytes, rate: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setparams((1, 2, rate, 0, "NONE", ""))
+        out.writeframes(pcm)
+    return buf.getvalue()
+
+
+@dataclass
+class Scan:
+    hits: list[tuple[int, dict]] = field(default_factory=list)
+    errors: Counter = field(default_factory=Counter)
+    misses: int = 0
+    silent: int = 0
+    extra: int = 0
+    consecutive_errors: int = 0
+
+    @property
+    def stopped(self):
+        return self.consecutive_errors >= 2 or bool(self.errors["rate_limit"])
+
+    async def check(self, client, start: int, pcm: bytes, rate: int = RATE) -> bool:
+        """Only a genuine no-match can trigger a shifted or speed-adjusted check."""
+        from shazamio import RateLimited, SignatureError
+
+        if not pcm.strip(b"\x00"):
+            self.silent += 1
+            return False
+        try:
+            response = await asyncio.wait_for(client.recognize(_wav(pcm, rate)), REQUEST_TIMEOUT)
+        except RateLimited:
+            reason = "rate_limit"
+        except asyncio.TimeoutError:
+            reason = "timeout"
+        except ClientError:
+            reason = "network"
+        except SignatureError:
+            reason = "format"
+        except Exception:
+            reason = "recognition"
+        else:
+            if isinstance(response, dict) and not response.get("error"):
+                track = response.get("track")
+                if isinstance(track, dict) and str(track.get("title") or "").strip():
+                    self.hits.append((start, {"track": {"title": track["title"], "subtitle": track.get("subtitle")}}))
+                    self.consecutive_errors = 0
+                    return False
+                if track is None and response.get("matches") == []:
+                    self.misses += 1
+                    self.consecutive_errors = 0
+                    return True
+            reason = "recognition"
+        self.errors[reason] += 1
+        self.consecutive_errors += 1
+        return False
+
+
+async def scan(executable: str, source: Path, input_options: tuple[str, ...], stage) -> Scan:
+    from aiohttp_retry import ExponentialRetry
+    from shazamio import HTTPClient, Shazam
+
+    result = Scan()
+    previous = b""
+    previous_missed = False
+    start = 0
+    async with HTTPClient(retry_options=ExponentialRetry(attempts=1)) as http:
+        client = Shazam(segment_duration_seconds=WINDOW, http_client=http)
+        async with _decoder(executable, source, input_options) as decoder:
+            while not result.stopped:
+                with stage("prepare"):
+                    pcm = await _read(decoder.stdout)
+                if not pcm or (start and len(pcm) <= PADDING_BYTES):
+                    if await asyncio.wait_for(decoder.wait(), timeout=10) or not start:
+                        result.errors["conversion"] += 1
+                    break
+                if start >= MAX_SECONDS:
+                    raise TooLong
+                with stage("inspect"):
+                    missed = await result.check(client, start, pcm)
+                    if (
+                        previous and (missed or previous_missed) and not result.errors
+                        and result.extra < EXTRA_CHECKS and len(pcm) >= WINDOW_BYTES // 2
+                    ):
+                        half = WINDOW_BYTES // 2
+                        shifted = previous[-half:] + pcm[:half]
+                        result.extra += 1
+                        if not await result.check(client, start - WINDOW // 2, shifted):
+                            missed = False
+                previous, previous_missed = pcm, missed
+                start += WINDOW
+
+            # For a single short clip there is no second window to overlap.
+            # Changing only the WAV rate tests speed/pitch edits without restarting FFmpeg.
+            if start == WINDOW and previous_missed and not result.errors:
+                with stage("inspect"):
+                    for rate in (RATE * 95 // 100, RATE * 105 // 100):
+                        result.extra += 1
+                        if not await result.check(client, 0, previous, rate):
+                            break
+    return result

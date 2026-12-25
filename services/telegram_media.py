@@ -15,6 +15,7 @@ from aiogram.types import BufferedInputFile, FSInputFile, Message, ReplyParamete
 
 from utils.messages import DOWNLOAD_ERROR
 from services import queue, settings, telemetry
+from services import music_recognition as music
 
 # Only self-contained media containers. In particular, never open playlists.
 INPUT_OPTIONS = (
@@ -39,11 +40,14 @@ async def _recognize(status: Message, source: Path, duration: float | None) -> N
         queue._recognize_music_tracks(source, duration, input_options=INPUT_OPTIONS),
         timeout=RECOGNITION_TIMEOUT,
     )
+    if tracks == music.TOO_LONG:
+        await status.edit_text(music.TOO_LONG)
+        return
     telemetry.delivered("recognition")
     if tracks:
         telemetry.delivered("match")
     if tracks is None:
-        await status.edit_text("❌ Не удалось распознать музыку. Попробуйте ещё раз.")
+        await status.edit_text(music.FAILED)
     elif not tracks:
         await status.edit_text("Музыка не найдена.")
     else:

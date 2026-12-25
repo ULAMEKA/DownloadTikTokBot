@@ -7,6 +7,7 @@ from pathlib import Path
 
 from utils.messages import DOWNLOAD_ERROR
 from services import settings
+from services import music_recognition as music
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, MessageEntityType
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
@@ -89,7 +90,11 @@ async def handle_attachment(message: Message, bot: Bot, attachment, is_video: bo
         await message.answer(DOWNLOAD_ERROR, reply_parameters=reply)
         return
     private = message.chat.type == ChatType.PRIVATE
+    too_long = (getattr(attachment, "duration", None) or 0) > music.MAX_SECONDS
     if not is_video and not private:
+        if too_long:
+            await message.answer(music.TOO_LONG, reply_parameters=reply)
+            return
         status = await message.answer(ACTIONS["music"][1], reply_parameters=reply)
         await process_media(bot, status, attachment.file_id, "music", user_id=message.from_user.id)
         return
@@ -98,13 +103,16 @@ async def handle_attachment(message: Message, bot: Bot, attachment, is_video: bo
     actions = tuple(action for action in ACTIONS
                     if (is_video or action in ("music", "voice"))
                     and (private or action != "voice")
-                    and (action != "music" or settings.get("music")))
+                    and (action != "music" or (settings.get("music") and not too_long)))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=ACTIONS[action][0], callback_data=f"attachment:{action}:{token}")]
         for action in actions
     ])
+    prompt = f"Что сделать с видео?\nКружок — первые {settings.get('note')} секунд." if is_video else "Что сделать с аудио?"
+    if too_long and settings.get("music"):
+        prompt += f"\n{music.TOO_LONG}"
     menu = await message.answer(
-        f"Что сделать с видео?\nКружок — первые {settings.get('note')} секунд." if is_video else "Что сделать с аудио?",
+        prompt,
         reply_markup=keyboard, reply_parameters=reply,
     )
     if len(_menus) >= MAX_MENUS:
