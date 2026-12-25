@@ -296,6 +296,7 @@ class JobStageMetrics:
     download_fallback: str = "none"
     split_attempts: int = 0
     preparation_mode: str = "direct"
+    music_errors: int = 0
 
     @contextmanager
     def stage(self, name: str):
@@ -2920,6 +2921,8 @@ async def _recognize_music_tracks(
         telemetry.music_error("conversion" if isinstance(error, OSError) else "recognition")
         return None
 
+    if metrics is not None:
+        metrics.music_errors = result.errors.total()
     for reason, count in result.errors.items():
         telemetry.music_error(reason, count)
     if result.misses:
@@ -2928,7 +2931,7 @@ async def _recognize_music_tracks(
     for start, response in sorted(result.hits, key=lambda hit: hit[0]):
         _add_music_track(tracks, start + (clip.start if clip else 0), response)
     text = _format_music_tracks(tracks)
-    if result.errors:
+    if result.warn_partial:
         return f"{text}\n\n{music.PARTIAL}" if text else None
     return text or ""
 
@@ -3236,7 +3239,8 @@ async def _process_music_job(
                 music_tracks = await _recognize_music_from_source(
                     request.tiktok_link, job.filename, request.format_id, metrics=metrics, clip=clip,
                 )
-                music.remember(key, music_tracks)
+                if not metrics.music_errors:
+                    music.remember(key, music_tracks)
             else:
                 telemetry.delivered("music_cache")
             retry = music_tracks is None

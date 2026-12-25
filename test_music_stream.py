@@ -134,6 +134,21 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
         fallback.assert_not_called()
         recognize.assert_not_awaited()
 
+    async def test_warning_uses_audio_duration_and_strict_threshold(self):
+        for seconds, replies, expected in (
+            (60, [TimeoutError()] + [hit('A')] * 4, False),
+            (59, [TimeoutError()] + [hit('A')] * 4, True),
+            (25, [hit('A'), hit('A'), TimeoutError()], False),
+            (24, [hit('A'), MISS, TimeoutError()], False),
+            (60, [hit('A')] * 4 + [RateLimited('limit')], False),
+            (61, [hit('A')] * 4 + [RateLimited('limit')], True),
+        ):
+            with self.subTest(seconds=seconds, expected=expected), patch.object(telemetry, 'music_error') as report:
+                result = await self.scan(seconds, replies)
+                self.assertIn('Test — A', result)
+                self.assertEqual(music.PARTIAL in result, expected)
+                report.assert_called_once()
+
     async def test_errors_are_not_misses_and_throttling_stops_requests(self):
         for errors in ([TimeoutError(), TimeoutError()], [RateLimited('slow')], [{'error': 'bad'}, MISS]):
             with self.subTest(errors=errors):
