@@ -22,6 +22,7 @@ WINDOW_BYTES = WINDOW * RATE * 2
 PADDING_BYTES = RATE * 2 // 10
 EXTRA_CHECKS = 2
 REQUEST_TIMEOUT = 15
+SCAN_TIMEOUT = 300
 _results: dict[bytes, tuple[float, str]] = {}
 
 
@@ -116,10 +117,14 @@ class Scan:
         except Exception:
             reason = "recognition"
         else:
-            if isinstance(response, dict) and not response.get("error"):
+            if isinstance(response, dict) and not (response.get("error") or response.get("errors")):
                 track = response.get("track")
-                if isinstance(track, dict) and str(track.get("title") or "").strip():
-                    self.hits.append((start, {"track": {"title": track["title"], "subtitle": track.get("subtitle")}}))
+                title = track.get("title") if isinstance(track, dict) else None
+                if isinstance(title, str) and title.strip():
+                    artist = track.get("subtitle")
+                    self.hits.append((start, {"track": {
+                        "title": title, "subtitle": artist if isinstance(artist, str) else None,
+                    }}))
                     self.consecutive_errors = 0
                     return False
                 if track is None and response.get("matches") == []:
@@ -133,11 +138,21 @@ class Scan:
 
 
 async def scan(executable: str, source: Path, input_options: tuple[str, ...], stage, clip: Clip | None = None) -> Scan:
+    result = Scan()
+    try:
+        await asyncio.wait_for(_scan_into(result, executable, source, input_options, stage, clip), SCAN_TIMEOUT)
+    except asyncio.TimeoutError:
+        result.errors["timeout"] += 1
+    return result
+
+
+async def _scan_into(result: Scan, executable: str, source: Path, input_options: tuple[str, ...],
+                     stage, clip: Clip | None) -> None:
     from aiohttp_retry import ExponentialRetry
     from shazamio import HTTPClient, Shazam
 
-    result = Scan()
     previous = b""
+    speed_sample = b""
     previous_missed = False
     start = 0
     async with HTTPClient(retry_options=ExponentialRetry(attempts=1)) as http:
@@ -154,6 +169,10 @@ async def scan(executable: str, source: Path, input_options: tuple[str, ...], st
                     raise TooLong
                 with stage("inspect"):
                     missed = await result.check(client, start, pcm)
+                    if start == 0 and missed:
+                        speed_sample = pcm
+                    elif len(pcm) >= WINDOW_BYTES // 2:
+                        speed_sample = b""
                     if (
                         previous and (missed or previous_missed) and not result.errors
                         and result.extra < EXTRA_CHECKS and len(pcm) >= WINDOW_BYTES // 2
@@ -166,12 +185,10 @@ async def scan(executable: str, source: Path, input_options: tuple[str, ...], st
                 previous, previous_missed = pcm, missed
                 start += WINDOW
 
-            # For a single short clip there is no second window to overlap.
-            # Changing only the WAV rate tests speed/pitch edits without restarting FFmpeg.
-            if start == WINDOW and previous_missed and not result.errors:
+            # The first window may be followed by too little audio for a full shift.
+            if speed_sample and not result.hits and not result.errors and not result.extra:
                 with stage("inspect"):
                     for rate in (RATE * 95 // 100, RATE * 105 // 100):
                         result.extra += 1
-                        if not await result.check(client, 0, previous, rate):
+                        if not await result.check(client, 0, speed_sample, rate):
                             break
-    return result

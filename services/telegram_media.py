@@ -23,7 +23,6 @@ INPUT_OPTIONS = (
     "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,flv,asf,mp3,aac,ogg,wav,flac,amr",
 )
 MAX_PENDING_JOBS = 32
-RECOGNITION_TIMEOUT = 300
 _pending_jobs: Counter[int] = Counter()
 
 
@@ -37,10 +36,7 @@ async def _recognize(status: Message, source: Path, duration: float | None, *,
     if not duration or not math.isfinite(duration) or duration <= 0:
         await status.edit_text(DOWNLOAD_ERROR)
         return
-    tracks = await asyncio.wait_for(
-        queue._recognize_music_tracks(source, duration, input_options=INPUT_OPTIONS, clip=clip),
-        timeout=RECOGNITION_TIMEOUT,
-    )
+    tracks = await queue._recognize_music_tracks(source, duration, input_options=INPUT_OPTIONS, clip=clip)
     if tracks in clips.NOTICES:
         clips.bind(user_id, status, clips.Source(file_id=file_id, duration=duration))
         await status.edit_text(tracks, parse_mode=ParseMode.HTML)

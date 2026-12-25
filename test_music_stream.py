@@ -91,6 +91,13 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x[2] for x in self.windows], [16000, 15200, 16800])
         self.assertIn('00:00 — Test — B', result)
 
+    async def test_short_tail_without_a_full_shift_uses_first_window_for_speed_checks(self):
+        result = await self.scan(13, [MISS, MISS, hit('C')])
+        self.assertEqual(self.windows, [(0, 192000, 16000), (12, 16000, 16000), (0, 192000, 15200)])
+        self.assertIn('00:00 — Test — C', result)
+        await self.scan(17, [MISS, hit('A')])
+        self.assertEqual(len(self.windows), 2)
+
     async def test_over_limit_known_or_underreported(self):
         with patch('asyncio.create_subprocess_exec') as launch:
             result = await queue._recognize_music_tracks(self.path, 421)
@@ -136,6 +143,35 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Test — A', result)
         self.assertIn('не полностью', result)
         self.assertEqual(len(self.windows), 2)
+
+    async def test_malformed_tracks_and_error_envelopes_never_retry_as_misses(self):
+        for reply in (hit([1]), {'matches': [], 'errors': [{'status': 'unavailable'}]}):
+            self.assertIsNone(await self.scan(10, [reply, MISS, MISS]))
+            self.assertEqual(len(self.windows), 1)
+
+    async def test_timeout_preserves_partial_tracks_and_records_cause(self):
+        original_read = music._read
+        for deadline in (False, True):
+            calls = 0
+
+            async def stall(stream):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return await original_read(stream)
+                if deadline:
+                    await asyncio.sleep(2)
+                raise asyncio.TimeoutError
+
+            with (
+                patch.object(music, '_read', side_effect=stall),
+                patch.object(music, 'SCAN_TIMEOUT', 1, create=True),
+                patch.object(telemetry, 'music_error') as report,
+            ):
+                result = await self.scan(36, [hit("A")])
+            self.assertIn('Test — A', result)
+            self.assertTrue(result.endswith(music.PARTIAL))
+            report.assert_called_once_with("timeout", 1)
 
     async def test_cancel_reaps_ffmpeg_and_closes_http_client(self):
         write_audio(self.path, 150)
