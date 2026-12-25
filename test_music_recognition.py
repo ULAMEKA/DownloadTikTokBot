@@ -28,6 +28,11 @@ from services.queue import (
 
 
 class MusicSessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        cache = patch.object(queue.music, "_results", {})
+        cache.start()
+        self.addCleanup(cache.stop)
+
     async def test_recognition_and_ui_run_after_request_session_is_closed(self):
         session_closed = asyncio.Event()
         metrics = queue.JobStageMetrics(job_id=1)

@@ -257,6 +257,7 @@ class FinalizationRetryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(queue, "SessionLocal", failing_factory),
+            patch.object(queue.music, "_results", {}),
             patch.object(queue, "_load_music_request", AsyncMock(return_value=request_snapshot)),
             patch.object(queue, "_recognize_music_from_source", recognize),
             patch.object(queue, "show_music_request_result", deliver),
