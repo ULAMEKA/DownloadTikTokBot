@@ -186,6 +186,7 @@ class ConvertedDownloadTests(unittest.IsolatedAsyncioTestCase):
             bot = SimpleNamespace(
                 send_video=AsyncMock(side_effect=upload),
                 send_video_note=AsyncMock(),
+                edit_message_text=AsyncMock(),
                 edit_message_media=AsyncMock(),
                 delete_message=AsyncMock(),
             )
@@ -206,10 +207,14 @@ class ConvertedDownloadTests(unittest.IsolatedAsyncioTestCase):
 
             discard.assert_awaited_once_with(job.id)
             bot.send_video_note.assert_not_awaited()
-            bot.edit_message_media.assert_awaited_once()
-            options = bot.edit_message_media.await_args.kwargs
+            bot.edit_message_media.assert_not_awaited()
+            options = bot.edit_message_text.await_args.kwargs
             self.assertEqual(options["inline_message_id"], "inline:id")
-            self.assertEqual(options["media"].media, "stored-video")
+            button = options["reply_markup"].inline_keyboard[0][0]
+            self.assertIn("Отправить кружок", button.text)
+            key = button.switch_inline_query_current_chat
+            self.assertEqual(queue.inline_voice.lookup(key, 42).file_id, "stored-video")
+            queue.inline_voice._ready.pop(key)
             bot.delete_message.assert_awaited_once_with(chat_id="-1001", message_id=9)
             self.assertEqual(list(work.iterdir()), [])
 
