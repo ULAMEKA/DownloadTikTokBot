@@ -73,7 +73,7 @@ async def start_handler(
         request = music_context.get(payload.removeprefix("clip_"))
         if (message.chat.type != ChatType.PRIVATE or not message.from_user or not request
                 or not request.inline_message_id or request.user_id != str(message.from_user.id)
-                or request.music_tracks not in clips.NOTICES):
+                or request.state != "done"):
             await message.answer("Ссылка устарела или предназначена другому пользователю.")
             return
         if reason := settings.blocked(analytics.platform_for(request.tiktok_link), music=True):

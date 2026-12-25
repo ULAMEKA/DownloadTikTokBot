@@ -134,19 +134,17 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
         fallback.assert_not_called()
         recognize.assert_not_awaited()
 
-    async def test_warning_uses_audio_duration_and_strict_threshold(self):
-        for seconds, replies, expected in (
-            (60, [TimeoutError()] + [hit('A')] * 4, False),
-            (59, [TimeoutError()] + [hit('A')] * 4, True),
-            (25, [hit('A'), hit('A'), TimeoutError()], False),
-            (24, [hit('A'), MISS, TimeoutError()], False),
-            (60, [hit('A')] * 4 + [RateLimited('limit')], False),
-            (61, [hit('A')] * 4 + [RateLimited('limit')], True),
+    async def test_partial_matches_keep_errors_in_admin_only(self):
+        for seconds, replies in (
+            (60, [TimeoutError()] + [hit('A')] * 4),
+            (59, [TimeoutError()] + [hit('A')] * 4),
+            (24, [hit('A'), MISS, TimeoutError()]),
+            (61, [hit('A')] * 4 + [RateLimited('limit')]),
         ):
-            with self.subTest(seconds=seconds, expected=expected), patch.object(telemetry, 'music_error') as report:
+            with self.subTest(seconds=seconds), patch.object(telemetry, 'music_error') as report:
                 result = await self.scan(seconds, replies)
                 self.assertIn('Test — A', result)
-                self.assertEqual(music.PARTIAL in result, expected)
+                self.assertNotIn('не полностью', result)
                 report.assert_called_once()
 
     async def test_errors_are_not_misses_and_throttling_stops_requests(self):
@@ -156,7 +154,7 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.windows), len(errors))
         result = await self.scan(60, [hit('A'), RateLimited('slow')])
         self.assertIn('Test — A', result)
-        self.assertIn('не полностью', result)
+        self.assertNotIn('не полностью', result)
         self.assertEqual(len(self.windows), 2)
 
     async def test_malformed_tracks_and_error_envelopes_never_retry_as_misses(self):
@@ -185,7 +183,7 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
             ):
                 result = await self.scan(36, [hit("A")])
             self.assertIn('Test — A', result)
-            self.assertTrue(result.endswith(music.PARTIAL))
+            self.assertNotIn('не полностью', result)
             report.assert_called_once_with("timeout", 1)
 
     async def test_cancel_reaps_ffmpeg_and_closes_http_client(self):
@@ -225,13 +223,18 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
         url = 'https://x.com/demo/status/984235'
         job = queue.QueueJob(1, '1', '1', 'song', url, None, None, 'music:token', None)
         request = queue.MusicRequestSnapshot('token', '1', '1', 17, None, url, None, 'queued', None)
+        answers = iter(['', None, music.TOO_LONG, 'A', 'B', 'C'])
+
+        async def scan(*args, metrics, **kwargs):
+            text = next(answers)
+            metrics.music_errors = int(text == 'A')
+            return text
+
         with (
             patch.object(music, '_results', {}, create=True) as cache,
             patch.object(music, 'monotonic', return_value=0, create=True) as clock,
             patch.object(queue, '_load_music_request', return_value=request),
-            patch.object(queue, '_recognize_music_from_source', side_effect=[
-                '', None, music.TOO_LONG, 'A\\n' + music.PARTIAL, 'B', 'C',
-            ]) as recognize,
+            patch.object(queue, '_recognize_music_from_source', side_effect=scan) as recognize,
             patch.object(queue, '_finish_music_job', return_value=request),
             patch.object(queue, 'update_music_request_message'),
             patch.object(queue, 'show_music_request_result') as show,

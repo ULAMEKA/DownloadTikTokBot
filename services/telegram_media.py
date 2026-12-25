@@ -46,18 +46,20 @@ async def _recognize(status: Message, source: Path, duration: float | None, *,
         telemetry.delivered("match")
     if tracks is None:
         await status.edit_text(music.FAILED)
-    elif not tracks:
-        await status.edit_text("Музыка не найдена.")
     else:
-        first, *rest = queue._music_message_parts(tracks)
-        await status.edit_text(first, parse_mode=ParseMode.HTML)
+        first, *rest = queue._music_result_parts(tracks)
+        target = clips.Source(file_id=file_id, duration=duration)
+        clips.bind(user_id, status, target)
+        markup = clips.markup()
+        await status.edit_text(first, parse_mode=ParseMode.HTML, reply_markup=markup)
         try:
             for part in rest:
                 try:
-                    await status.answer(part, parse_mode=ParseMode.HTML)
+                    sent = await status.answer(part, parse_mode=ParseMode.HTML, reply_markup=markup)
                 except TelegramRetryAfter as error:
                     await asyncio.sleep(error.retry_after)
-                    await status.answer(part, parse_mode=ParseMode.HTML)
+                    sent = await status.answer(part, parse_mode=ParseMode.HTML, reply_markup=markup)
+                clips.bind(user_id, sent, target)
         except Exception:
             # A failed continuation must never erase the already published result.
             try:

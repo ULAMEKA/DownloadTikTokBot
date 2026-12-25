@@ -16,6 +16,28 @@ SOURCE_URL = "https://www.tiktok.com/@a/video/123"
 
 
 class AdvertisementDeadlineOrderingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_x_text_result_keeps_placeholder_editable_as_text(self):
+        url = "https://x.com/demo/status/123"
+        result = SimpleNamespace(query=url, inline_message_id="x-id", result_id="download",
+                                 from_user=SimpleNamespace(id=42))
+        for campaign in (None, {"text": "ad", "media_id": "promo", "media_type": "photo"}):
+            bot = AsyncMock()
+            with (
+                patch.object(inline_handler, "_canonical_url", return_value=url),
+                patch.object(inline_handler, "select_campaign", return_value=campaign),
+                patch.object(inline_handler, "AD_PLACEHOLDER_ANIMATION_FILE_ID", "gif"),
+                patch.object(inline_handler, "count_campaign_impression") as impression,
+                patch.object(inline_handler, "enqueue_download", return_value=True),
+                patch.object(inline_handler, "video_queue_position", return_value=1),
+            ):
+                await inline_handler.chosen_download(result, AsyncMock(), bot)
+                await queue._deliver_inline_post(bot, "x-id", [], "Post text", False, url)
+            bot.edit_message_media.assert_not_awaited()
+            bot.edit_message_caption.assert_not_awaited()
+            impression.assert_not_called()
+            self.assertEqual(bot.edit_message_text.await_args.kwargs["text"], "Post text")
+            self.assertIsNone(bot.edit_message_text.await_args.kwargs["reply_markup"])
+
     def tearDown(self):
         link_handler._pending.clear()
         queue._placeholder_ready_at.clear()

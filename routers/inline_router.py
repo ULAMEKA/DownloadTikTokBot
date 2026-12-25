@@ -278,11 +278,17 @@ async def chosen_download(result: ChosenInlineResult, session: AsyncSession, bot
         inline_message_id=inline_message_id,
     )
 
+    # X posts may contain only text. A media placeholder cannot reliably be
+    # turned back into a plain inline message when the download finishes.
+    keep_text = analytics.platform_for(url) == "twitter"
     campaign = select_campaign()
+    if keep_text and campaign and campaign.get("media_id"):
+        release_campaign(campaign)
+        campaign = None
     try:
         media_id = (campaign or {}).get("media_id") or AD_PLACEHOLDER_ANIMATION_FILE_ID
         media_type = (campaign or {}).get("media_type") or "animation"
-        if raw_inline_message_id and media_id:
+        if raw_inline_message_id and media_id and not keep_text:
             media_class = {"animation": InputMediaAnimation, "photo": InputMediaPhoto, "video": InputMediaVideo}[media_type]
             try:
                 await bot.edit_message_media(
@@ -339,6 +345,15 @@ async def chosen_download(result: ChosenInlineResult, session: AsyncSession, bot
     position = await video_queue_position(session, queue_item.id)
     if raw_inline_message_id:
         caption = campaign_caption(campaign, position)
+        if keep_text:
+            try:
+                await bot.edit_message_text(
+                    inline_message_id=raw_inline_message_id, text=caption,
+                    parse_mode="HTML", reply_markup=campaign_markup(campaign, inline=True),
+                )
+            except (TelegramBadRequest, TelegramForbiddenError):
+                pass
+            return
         try:
             await bot.edit_message_caption(
                 inline_message_id=raw_inline_message_id,

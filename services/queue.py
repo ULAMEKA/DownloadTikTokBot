@@ -2931,8 +2931,8 @@ async def _recognize_music_tracks(
     for start, response in sorted(result.hits, key=lambda hit: hit[0]):
         _add_music_track(tracks, start + (clip.start if clip else 0), response)
     text = _format_music_tracks(tracks)
-    if result.warn_partial:
-        return f"{text}\n\n{music.PARTIAL}" if text else None
+    if not text and result.unreliable_miss:
+        return None
     return text or ""
 
 
@@ -2968,26 +2968,30 @@ async def update_music_request_message(
         logging.warning("Не удалось обновить карточку распознавания: %s", error)
 
 
+def _music_result_parts(tracks: str | None, url: str | None = None) -> list[str]:
+    source = source_link(url) if url else ""
+    suffix = f"{source}\n\n{clips.RESULT_HINT}" if source else clips.RESULT_HINT
+    return _music_message_parts(tracks or "🎵 Музыка не найдена.", suffix)
+
+
 async def show_music_request_page(
     bot: Bot,
     request: MusicRequest | MusicRequestSnapshot,
     page: int,
 ) -> None:
     """Show one inline page so a long result remains fully accessible."""
-    music_tracks = request.music_tracks
-    if not music_tracks:
-        await update_music_request_message(bot, request, "🎵 Музыка в ролике не найдена.")
-        return
-
-    source = source_link(request.tiktok_link) if request.tiktok_link else None
-    parts = _music_message_parts(music_tracks, source)
+    parts = _music_result_parts(request.music_tracks, request.tiktok_link)
     page = min(max(page, 0), len(parts) - 1)
+    markup = _music_result_markup(request.token, page, len(parts))
+    username = await _get_music_bot_username(bot)
+    if username:
+        markup = clips.markup(url=f"https://t.me/{username}?start=clip_{request.token}", navigation=markup)
     await update_music_request_message(
         bot,
         request,
         parts[page],
         include_source=False,
-        reply_markup=_music_result_markup(request.token, page, len(parts)),
+        reply_markup=markup,
     )
 
 
@@ -2996,20 +3000,19 @@ async def show_music_request_result(
     request: MusicRequest | MusicRequestSnapshot,
     music_tracks: str | None,
 ) -> None:
-    if not music_tracks:
-        await update_music_request_message(bot, request, "🎵 Музыка в ролике не найдена.")
-        return
-
     if request.inline_message_id:
         await show_music_request_page(bot, request, 0)
         return
 
-    source = source_link(request.tiktok_link) if request.tiktok_link else None
-    parts = _music_message_parts(music_tracks, source)
-    await update_music_request_message(bot, request, parts[0], include_source=False)
+    parts = _music_result_parts(music_tracks, request.tiktok_link)
+    source = clips.Source(url=request.tiktok_link, format_id=request.format_id)
+    if request.status_message_id:
+        clips.register(int(request.user_id), int(request.chat_id), request.status_message_id, source)
+    await update_music_request_message(bot, request, parts[0], include_source=False, reply_markup=clips.markup())
     for part in parts[1:]:
         try:
-            await bot.send_message(request.chat_id, part, parse_mode=ParseMode.HTML)
+            sent = await bot.send_message(request.chat_id, part, parse_mode=ParseMode.HTML, reply_markup=clips.markup())
+            clips.bind(int(request.user_id), sent, source)
         except Exception as error:
             logging.warning("Не удалось отправить продолжение списка треков: %s", error)
             return

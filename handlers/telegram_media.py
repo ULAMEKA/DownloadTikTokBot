@@ -10,7 +10,7 @@ from services import settings, analytics, queue, music_clips as clips
 from services import music_recognition as music
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, MessageEntityType, ParseMode
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
+from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 
 from services.post_media import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
 from services.telegram_media import process_media, too_large
@@ -81,6 +81,26 @@ async def _requested_media(message: Message, bot: Bot):
         return False
     file, is_video = attachment
     return {"attachment": file, "is_video": is_video, "source_id": source.message_id}
+
+
+@router.callback_query(F.data == clips.PICK)
+async def choose_fragment(callback: CallbackQuery):
+    message = callback.message
+    user_id = callback.from_user.id
+    source = (clips.resolve(user_id, message.chat.id, message.message_id)
+              if isinstance(message, Message) else None)
+    if source is None:
+        await callback.answer("Кнопка устарела или предназначена другому пользователю.", show_alert=True)
+        return
+    if reason := settings.blocked(analytics.platform_for(source.url) if source.url else "telegram", music=True):
+        await callback.answer(reason, show_alert=True)
+        return
+    await callback.answer()
+    prompt = await message.answer(
+        clips.PROMPT, parse_mode=ParseMode.HTML,
+        reply_markup=ForceReply(input_field_placeholder="12:30–18:45") if message.chat.type == ChatType.PRIVATE else None,
+    )
+    clips.bind(user_id, prompt, source)
 
 
 def clip_reply(message: Message):
