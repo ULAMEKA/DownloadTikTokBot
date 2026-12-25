@@ -92,6 +92,14 @@ class Scan:
     silent: int = 0
     extra: int = 0
     consecutive_errors: int = 0
+    audio_bytes: int = 0
+    failed_bytes: int = 0
+    completed: bool = False
+
+    @property
+    def warn_partial(self) -> bool:
+        # Fixed-rate PCM makes byte counts proportional to duration, even for a short tail.
+        return not self.completed or self.failed_bytes * 5 > self.audio_bytes
 
     @property
     def stopped(self):
@@ -158,17 +166,26 @@ async def _scan_into(result: Scan, executable: str, source: Path, input_options:
     async with HTTPClient(retry_options=ExponentialRetry(attempts=1)) as http:
         client = Shazam(segment_duration_seconds=WINDOW, http_client=http)
         async with _decoder(executable, source, input_options, clip) as decoder:
-            while not result.stopped:
+            while True:
                 with stage("prepare"):
                     pcm = await _read(decoder.stdout)
                 if not pcm or (start and len(pcm) <= PADDING_BYTES):
                     if await asyncio.wait_for(decoder.wait(), timeout=10) or not start:
                         result.errors["conversion"] += 1
+                    else:
+                        result.completed = True
+                    break
+                # A stop condition on the very last window did not cut the scan short.
+                if result.stopped:
                     break
                 if start >= MAX_SECONDS:
                     raise TooLong
                 with stage("inspect"):
+                    result.audio_bytes += len(pcm)
+                    errors_before = result.errors.total()
                     missed = await result.check(client, start, pcm)
+                    if result.errors.total() > errors_before:
+                        result.failed_bytes += len(pcm)
                     if start == 0 and missed:
                         speed_sample = pcm
                     elif len(pcm) >= WINDOW_BYTES // 2:
