@@ -40,10 +40,15 @@ Telegram-бот на `aiogram` для загрузки видео из TikTok и
 - После отправки ссылки в личном чате кнопку `🎵 Распознать музыку` можно
   нажать сразу или использовать карточку под уже загруженным видео. После
   нажатия сообщение меняется на «Идёт распознавание», а затем — на список
-  найденных треков из последовательных 15-секундных фрагментов. В inline-режиме есть
+  найденных треков из последовательных 12-секундных фрагментов. В inline-режиме есть
   отдельный текстовый результат `🎵 Распознать музыку` с тем же сценарием;
   длинный список в нём листается стрелками.
   Режим «без описания» остаётся без дополнительного сообщения.
+- Лимит распознавания — 7 минут. Один процесс FFmpeg передаёт звук в ShazamIO.
+  Бот пропускает тишину и делает до двух дополнительных проверок со сдвигом на
+  6 секунд или изменением скорости на 5% для короткой записи. Полные списки треков
+  по ссылкам хранятся в памяти до часа (128 записей). Вложения Telegram не кэшируются.
+  В разделе «Функции» видны ошибки распознавания и число фрагментов без совпадений.
 - Распознавание использует неофициальный ShazamIO, поэтому работает в режиме
   best effort: часть треков может не найтись, а сервис может быть временно недоступен.
 
@@ -317,9 +322,14 @@ Deno или совместимую версию Node.js в `PATH`.
 - In private chat, `🎵 Recognize music` is available immediately after sending
   the link and also below a downloaded video. After it is pressed, the message
   changes to "Recognizing" and then to the tracks found in sequential
-  15-second chunks. Inline mode has a separate text-only
+  12-second chunks. Inline mode has a separate text-only
   `🎵 Recognize music` result with the same flow; long lists use arrow buttons
   for pagination. No-description mode stays free of the extra message.
+- Recognition is limited to 7 minutes. One FFmpeg process streams audio to ShazamIO.
+  Silent chunks are skipped. Up to two extra checks use a 6-second offset or a 5%
+  speed change for short clips. Only complete link matches are cached in memory
+  for one hour (128 entries). Telegram uploads bypass this cache. The features
+  report includes recognition errors and unmatched windows.
 - Recognition uses the unofficial ShazamIO client on a best-effort basis: some
   tracks may not be found and the service can be temporarily unavailable.
 

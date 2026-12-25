@@ -39,6 +39,14 @@ Reject music recognition over seven minutes, including Telegram attachments and 
 - [ ] Add bounded in-memory caching for successful link jobs, count failure reasons, document behavior in both languages.
 - [ ] Run python -m unittest test_music_stream test_music_recognition test_telegram_media test_analytics_reports. Expect all green. Commit locally.
 
+### Task 3: User-selected excerpt from a long source
+
+**Files:** services/music_clips.py, services/music_recognition.py, services/queue.py, services/telegram_media.py, handlers/telegram_media.py, routers/command_router.py, README.md, test_music_clips.py.
+
+- [ ] Test minute/hour input examples, negative and reversed ranges, endpoints beyond the source, exactly 420 seconds, scoped replies and expiry, queue persistence, original timestamps and distinct cache entries. Confirm failures first.
+- [ ] Accept a reply to the long-recording notice with two timestamps. Render two separate code blocks under «Пример:». Carry the range through the queue for links, use the existing attachment worker for Telegram, and seek before extracting. Keep group and inline permissions intact.
+- [ ] Run python -m unittest test_music_clips test_music_stream test_telegram_media_handlers test_music_recognition. Expect all green. Commit locally.
+
 ## Final verification
 
 Run python -m unittest discover -p "test_*.py" and python -m unittest discover -s tests, check dependencies, git status and git diff --check. Review whole branch.

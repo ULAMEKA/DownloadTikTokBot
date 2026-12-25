@@ -19,6 +19,9 @@ _initialized = set()
 EVENTS = {'retry', 'recovered', 'voice', 'request', 'success', 'failure', 'cache', 'photo', 'video', 'album', 'audio', 'inline_query', 'preview', 'unavailable', 'chosen', 'start', 'queue_ms', 'download_ms', 'prepare_ms', 'delivery_ms', 'recognition', 'match', 'document', 'animation', 'text'}
 
 
+EVENTS.update({"music_error", "music_miss", "music_cache"})
+
+
 @contextmanager
 def _connect():
     con = sqlite3.connect(str(DB_PATH), timeout=30)

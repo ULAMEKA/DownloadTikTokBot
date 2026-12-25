@@ -4,12 +4,13 @@ import subprocess
 import tempfile
 import unittest
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from shazamio import RateLimited, Shazam
 
-from services import queue
+from services import analytics, music_recognition as music, queue, reports, telemetry
 from services.telegram_media import INPUT_OPTIONS
 
 
@@ -168,3 +169,39 @@ class MusicStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(children[0].returncode)
         self.assertEqual(clients[0].retry_options.attempts, 1)
         close.assert_awaited_once_with(clients[0])
+
+    async def test_link_cache_only_reuses_complete_results(self):
+        url = 'https://x.com/demo/status/984235'
+        job = queue.QueueJob(1, '1', '1', 'song', url, None, None, 'music:token', None)
+        request = queue.MusicRequestSnapshot('token', '1', '1', 17, None, url, None, 'queued', None)
+        with (
+            patch.object(music, '_results', {}, create=True) as cache,
+            patch.object(music, 'monotonic', return_value=0, create=True) as clock,
+            patch.object(queue, '_load_music_request', return_value=request),
+            patch.object(queue, '_recognize_music_from_source', side_effect=[
+                '', None, music.TOO_LONG, 'A\\n' + music.PARTIAL, 'B', 'C',
+            ]) as recognize,
+            patch.object(queue, '_finish_music_job', return_value=request),
+            patch.object(queue, 'update_music_request_message'),
+            patch.object(queue, 'show_music_request_result') as show,
+        ):
+            for _ in range(6):
+                await queue._process_music_job(None, job, 'token')
+            self.assertEqual(recognize.await_count, 5)
+            self.assertEqual(show.await_args.args[-1], 'B')
+            self.assertNotIn(url, repr(cache))
+            clock.return_value = 3601
+            await queue._process_music_job(None, job, 'token')
+            self.assertEqual(show.await_args.args[-1], 'C')
+
+    async def test_anonymous_music_failures_in_features_report(self):
+        db = self.path.with_suffix('.db')
+        today = datetime.now(timezone.utc).date()
+        with patch.object(analytics, 'DB_PATH', db), patch.object(telemetry, 'enabled', True):
+            async with telemetry.track('', 'attachment', 'recognition'):
+                await self.scan(24, [TimeoutError('SECRET'), RateLimited('SECRET')])
+            report = await reports.render('features', today, today)
+            self.assertIn('Истекло время ожидания: 1', report)
+            self.assertIn('Ограничение частоты: 1', report)
+            self.assertNotIn(b'SECRET', db.read_bytes())
+            self.assertEqual(await reports.health(), {})

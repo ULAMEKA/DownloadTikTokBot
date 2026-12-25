@@ -2890,6 +2890,7 @@ async def _recognize_music_tracks(
             with _job_stage(metrics, "prepare"):
                 duration = (await run_media_work(_probe_media, video_path, input_options)).duration
         if not duration or not math.isfinite(duration) or duration <= 0:
+            telemetry.music_error("format")
             return None
         if duration > music.MAX_SECONDS:
             return music.TOO_LONG
@@ -2900,8 +2901,13 @@ async def _recognize_music_tracks(
         return music.TOO_LONG
     except Exception as error:
         logging.warning("Music recognition failed (%s)", type(error).__name__)
+        telemetry.music_error("conversion" if isinstance(error, OSError) else "recognition")
         return None
 
+    for reason, count in result.errors.items():
+        telemetry.music_error(reason, count)
+    if result.misses:
+        telemetry.delivered("music_miss", count=result.misses)
     tracks: list[MusicTrack] = []
     for start, response in sorted(result.hits, key=lambda hit: hit[0]):
         _add_music_track(tracks, start, response)
@@ -3169,12 +3175,15 @@ async def _process_music_job(
             if request.inline_message_id and analytics.platform_for(request.tiktok_link) == "youtube":
                 await _finish_music_job(job.id, token, None, retry=False)
                 return
-            music_tracks = await _recognize_music_from_source(
-                request.tiktok_link,
-                job.filename,
-                request.format_id,
-                metrics=metrics,
-            )
+            key = music.cache_key(request.tiktok_link, request.format_id)
+            music_tracks = music.lookup(key)
+            if music_tracks is None:
+                music_tracks = await _recognize_music_from_source(
+                    request.tiktok_link, job.filename, request.format_id, metrics=metrics,
+                )
+                music.remember(key, music_tracks)
+            else:
+                telemetry.delivered("music_cache")
             retry = music_tracks is None
             result_text = music.FAILED
 

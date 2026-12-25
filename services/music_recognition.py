@@ -1,12 +1,14 @@
 """One bounded audio stream per request. A single client sends fingerprints sequentially."""
 
 import asyncio
+import hashlib
 import io
 import wave
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 
 from aiohttp import ClientError
 
@@ -21,6 +23,27 @@ WINDOW_BYTES = WINDOW * RATE * 2
 PADDING_BYTES = RATE * 2 // 10
 EXTRA_CHECKS = 2
 REQUEST_TIMEOUT = 15
+_results: dict[bytes, tuple[float, str]] = {}
+
+
+def cache_key(url: str, format_id: str | None) -> bytes:
+    return hashlib.sha256(f"{url}\0{format_id or ''}".encode()).digest()
+
+
+def lookup(key: bytes) -> str | None:
+    item = _results.get(key)
+    if item and item[0] > monotonic():
+        return item[1]
+    _results.pop(key, None)
+    return None
+
+
+def remember(key: bytes, text: str | None) -> None:
+    if not text or text == TOO_LONG or text.endswith(PARTIAL):
+        return
+    if len(_results) >= 128:
+        _results.pop(next(iter(_results)))
+    _results[key] = (monotonic() + 3600, text)
 
 
 class TooLong(Exception):

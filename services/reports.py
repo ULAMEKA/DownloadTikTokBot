@@ -106,6 +106,15 @@ def _render(section, start, end, compare):
         lines += [f'{PLATFORM_NAMES.get(name, "Другое")}: {n} {_bar(n, maximum)}' for name, n in counts.most_common()] or ['Нет данных']
     elif section == 'features':
         lines += [f'{label}: {_sum(rows, event)}' for event, label in [('start','Запуски'), ('photo','Фото'), ('video','Видео'), ('album','Альбомы'), ('audio','Аудио'), ('voice','Голосовые'), ('document','Документы'), ('animation','Анимации'), ('text','Текст'), ('recognition','Распознавания'), ('match','Найдено совпадений')]]
+        lines += [f"Фрагменты без совпадений: {_sum(rows, 'music_miss')}",
+                  f"Распознавания из кэша: {_sum(rows, 'music_cache')}"]
+        failures = Counter()
+        for row in rows:
+            if row[1] == "music_error":
+                failures[row[5]] += row[6]
+        if failures:
+            lines.append("Сбои распознавания")
+            lines.extend(f"{REASON_NAMES[reason]}: {count}" for reason, count in failures.most_common())
     elif section == 'inline':
         lines += [f'{label}: {_sum(rows, event)}' for event, label in [('inline_query','Запросы'), ('preview','Предпросмотры'), ('unavailable','Недоступно'), ('chosen','Выбрано')]]
         lines.append(f'Успешно: {_sum([r for r in rows if r[3] == "inline"], "success")}')
