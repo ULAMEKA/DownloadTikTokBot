@@ -149,7 +149,7 @@ async def _answer_inline_hint(query: InlineQuery, hint: str, *, cache_time: int 
 @inline_router.inline_query()
 async def handle_inline_query(query: InlineQuery, session: AsyncSession):
     text = query.query.strip()
-    if text.startswith(inline_voice.PREFIX):
+    if text.startswith(inline_voice.PREFIXES):
         await inline_voice.answer(query, text)
         return
 
@@ -203,7 +203,7 @@ async def handle_inline_query(query: InlineQuery, session: AsyncSession):
         if preview.has_video:
             results.append(_inline_result(
                 "download_circle", "Отправить как кружок",
-                f"Видео с круглой маской · до {settings.get('note')} с", "⏳ Готовлю видео…", markup,
+                f"Отдельным сообщением · до {settings.get('note')} с", "⏳ Готовлю кружок…", markup,
             ))
         if preview.has_audio:
             results.append(_inline_result(
@@ -217,12 +217,13 @@ async def handle_inline_query(query: InlineQuery, session: AsyncSession):
     await query.answer(results=results, cache_time=10, is_personal=True)
 
 
-@inline_router.chosen_inline_result(F.result_id.startswith(inline_voice.PREFIX))
-async def chosen_voice(result: ChosenInlineResult):
-    voice = inline_voice.lookup(result.result_id, result.from_user.id)
-    if voice and result.query.strip() == result.result_id:
-        async with telemetry.track("", "inline", VOICE_MODE, platform=voice.platform):
-            telemetry.delivered("voice", voice.size)
+@inline_router.chosen_inline_result(F.result_id.startswith(inline_voice.PREFIXES))
+async def chosen_ready_media(result: ChosenInlineResult):
+    media = inline_voice.lookup(result.result_id, result.from_user.id)
+    if media and result.query.strip() == result.result_id:
+        mode = VIDEO_NOTE_MODE if media.circle else VOICE_MODE
+        async with telemetry.track("", "inline", mode, platform=media.platform):
+            telemetry.delivered("video" if media.circle else "voice", media.size)
 
 
 @inline_router.chosen_inline_result(

@@ -170,6 +170,9 @@ TELEGRAM_BOT_API_URL=http://127.0.0.1:8081
   доступность ссылки и покажет превью. Для подходящих источников с настроенным
   хранилищем доступны «Отправить как кружок» (MP4 с круглой маской, до 60 секунд)
   и «Только звук · MP3».
+  Кружок и голосовое отправляются отдельным сообщением. Нажмите кнопку под
+  уведомлением о готовности и выберите запись в этом чате в течение 10 минут.
+  Выбрать её может только автор запроса.
 
 Поддерживаются отдельные публикации TikTok, Instagram, X (Twitter), Threads,
 YouTube, VK Видео, Pinterest, Bluesky и треки
@@ -456,6 +459,8 @@ the source and the parts.
 - **Inline mode:** type `@dwlttbot <link>` in any chat to check availability
   and see a preview. With a storage channel configured, compatible sources
   offer circular-mask MP4 (up to 60 seconds) and audio-only MP3 delivery.
+  Round videos and voice messages are sent separately. Only the requester can
+  use the ready button to select the recording in the same chat within 10 minutes.
 
 Supported sources include TikTok, Instagram, X (Twitter), Threads, YouTube,
 VK Video, Pinterest, Bluesky, and SoundCloud tracks.

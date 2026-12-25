@@ -4195,20 +4195,26 @@ async def _process_video_job(bot: Bot, job: QueueJob) -> None:
         )
 
 
-async def _prepare_inline_voice(bot: Bot, job: QueueJob, inline_id: str, output: Path) -> None:
+async def _prepare_inline_message(bot: Bot, job: QueueJob, inline_id: str, output: Path, *, circle=False) -> None:
     if not STORAGE_CHAT_ID:
-        raise MediaPreparationError("Для голосового нужен канал-хранилище")
-    stored = await bot.send_voice(
-        chat_id=STORAGE_CHAT_ID, voice=FSInputFile(output), disable_notification=True, **_upload_options(),
-    )
+        raise MediaPreparationError("Для inline-конвертации требуется канал-хранилище")
+    options = dict(chat_id=STORAGE_CHAT_ID, disable_notification=True, **_upload_options())
+    if circle:
+        stored = await bot.send_video(video=FSInputFile(output), supports_streaming=True, **options)
+    else:
+        stored = await bot.send_voice(voice=FSInputFile(output), **options)
     try:
-        if not stored.voice:
-            raise MediaPreparationError("Telegram не распознал голосовое сообщение")
-        key = inline_voice.prepare(str(job.user_id or job.chat_id), stored.voice.file_id,
-                                   analytics.platform_for(job.tiktok_link), telemetry.file_size(output))
+        media = stored.video if circle else stored.voice
+        if not media:
+            raise MediaPreparationError("Telegram не распознал тип сообщения")
+        key = inline_voice.prepare(
+            str(job.user_id or job.chat_id), media.file_id, analytics.platform_for(job.tiktok_link),
+            telemetry.file_size(output), circle=circle, caption=source_link(job.tiktok_link) if circle else None,
+        )
+        ready = "⭕ Кружок готов." if circle else "🎙 Голосовое готово."
         await bot.edit_message_text(
             inline_message_id=inline_id,
-            text="🎙 Голосовое готово. Нажмите кнопку и выберите запись в этом чате в течение 10 минут.",
+            text=f"{ready} Нажмите кнопку и выберите запись в этом чате в течение 10 минут.",
             reply_markup=inline_voice.markup(key),
         )
     finally:
@@ -4294,15 +4300,16 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                 if placeholder_id:
                     ready_at = _placeholder_ready_at.get((job.chat_id, placeholder_id), 0)
                     await asyncio.sleep(max(0, ready_at - loop.time()))
-                if voice and inline_id:
-                    await _prepare_inline_voice(bot, job, inline_id, output)
+                separate_message = inline_id and (voice or circle_mask)
+                if separate_message:
+                    await _prepare_inline_message(bot, job, inline_id, output, circle=circle_mask)
                 elif voice:
                     await bot.send_voice(chat_id=job.chat_id, voice=FSInputFile(output), **_upload_options())
                 elif inline_id:
                     if not STORAGE_CHAT_ID:
                         raise MediaPreparationError("Для inline-конвертации требуется канал-хранилище")
                     await _deliver_inline_post(
-                        bot, inline_id, [("audio" if audio_only else "video", output)],
+                        bot, inline_id, [("audio", output)],
                         source_link(job.tiktok_link), False, job.tiktok_link,
                     )
                 elif audio_only:
@@ -4319,9 +4326,8 @@ async def _process_converted_download(bot: Bot, job: QueueJob) -> None:
                         video_note=FSInputFile(output),
                         length=VIDEO_NOTE_SIZE,
                     )
-                # Inline preparation is not a delivery. Count it when Telegram
-                # confirms the user selected the cached voice result.
-                if not (voice and inline_id):
+                # Count separate messages only after the user selects the cached result.
+                if not separate_message:
                     telemetry.delivered("voice" if voice else "audio" if audio_only else "video",
                                         telemetry.file_size(output))
         except MissingAudioError:
