@@ -97,14 +97,12 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_music_uses_real_audio_chunks_without_database(self):
         await self.make_video()
-        async def recognize(filename):
-            self.assertTrue(Path(filename).read_bytes().startswith(b"RIFF"))
+        async def recognize(data):
+            self.assertTrue(data.startswith(b"RIFF"))
             return {"track": {"title": "Title", "subtitle": "A & B"}}
 
         with (
-            patch.dict("sys.modules", {"shazamio": SimpleNamespace(
-                Shazam=lambda **_: SimpleNamespace(recognize=recognize)
-            )}),
+            patch("shazamio.Shazam.recognize", side_effect=recognize),
             patch.object(queue, "SessionLocal") as session,
         ):
             await self.process("music")
@@ -212,11 +210,12 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_extractions_report_failure_instead_of_no_match(self):
         await self.make_video()
         with (
-            patch.dict("sys.modules", {"shazamio": SimpleNamespace(Shazam=lambda **_: object())}),
-            patch.object(queue, "_extract_music_chunk", side_effect=subprocess.CalledProcessError(1, "ffmpeg")),
+            patch("asyncio.create_subprocess_exec", side_effect=OSError("ffmpeg")),
+            patch("shazamio.Shazam.recognize") as recognize,
         ):
             await self.process("music")
         self.assertIn("Не удалось", self.status.edit_text.await_args.args[0])
+        recognize.assert_not_awaited()
 
     async def test_queue_rechecks_priority_when_attachment_releases_lock(self):
         music = queue.QueueJob(1, "1", "1", "song", "url", None, None, "music:queued", None)

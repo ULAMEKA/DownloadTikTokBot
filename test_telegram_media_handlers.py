@@ -48,6 +48,17 @@ class AttachmentHandlerTests(unittest.IsolatedAsyncioTestCase):
         menu = self.bot.await_args.args[0]
         return [button.callback_data for row in menu.reply_markup.inline_keyboard for button in row]
 
+    async def test_music_duration_limit_preserves_conversions(self):
+        await self.dispatch(video=dict(VIDEO, duration=421))
+        self.assertIn("7 мин", self.bot.await_args.args[0].text)
+        self.assertEqual([x.split(":")[1] for x in self.buttons()], ["note", "audio", "voice"])
+        await self.dispatch(audio=dict(AUDIO, duration=420))
+        self.assertIn(":music:", self.buttons()[0])
+        await self.dispatch(chat=GROUP, audio=dict(AUDIO, duration=421), caption="@DemoBot",
+                            caption_entities=[dict(type="mention", offset=0, length=8)])
+        self.assertIn("7 мин", self.bot.await_args.args[0].text)
+        self.process.assert_not_awaited()
+
     async def test_video_offers_four_actions_and_downloads_only_after_selection(self):
         for index, action in enumerate(("note", "music", "audio", "voice")):
             await self.dispatch(video=VIDEO)

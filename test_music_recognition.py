@@ -19,7 +19,6 @@ from services.queue import (
     MUSIC_PAGE_PREFIX,
     _add_music_track,
     _format_music_tracks,
-    _music_chunk_starts,
     _music_message_parts,
     _music_result_markup,
     _music_status_text,
@@ -29,6 +28,11 @@ from services.queue import (
 
 
 class MusicSessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        cache = patch.object(queue.music, "_results", {})
+        cache.start()
+        self.addCleanup(cache.stop)
+
     async def test_recognition_and_ui_run_after_request_session_is_closed(self):
         session_closed = asyncio.Event()
         metrics = queue.JobStageMetrics(job_id=1)
@@ -156,7 +160,7 @@ class MusicStageMetricsTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             video_dir = Path(directory)
 
-            def download(*_args):
+            def download(*_args, **_kwargs):
                 (video_dir / "music_hevc.mp4").write_bytes(b"hevc source")
                 return "123", 640, 360, "description", 15.0
 
@@ -179,31 +183,19 @@ class MusicStageMetricsTests(unittest.IsolatedAsyncioTestCase):
     async def test_download_ffmpeg_and_shazam_have_separate_stages(self):
         metrics = queue.JobStageMetrics(job_id=2)
 
-        class FakeShazam:
-            def __init__(self, *, segment_duration_seconds):
-                self.segment_duration_seconds = segment_duration_seconds
-
-            async def recognize(self, _path):
-                return {"track": {"title": "Song", "subtitle": "Artist"}}
-
         with tempfile.TemporaryDirectory() as directory:
             video_dir = Path(directory)
 
-            def download(*_args):
-                (video_dir / "music_job.mp4").write_bytes(b"video")
-                return "123", 640, 360, "description", 15.0
+            from test_music_stream import write_audio
 
-            def extract(_video_path, _start, output_path):
-                output_path.write_bytes(b"audio")
+            def download(*_args, **_kwargs):
+                write_audio(video_dir / "music_job.mp4", 15)
+                return "123", 640, 360, "description", 15.0
 
             with (
                 patch.object(queue, "VIDEO_DIR", video_dir),
                 patch.object(queue, "_download_media", side_effect=download),
-                patch.object(queue, "_extract_music_chunk", side_effect=extract),
-                patch.dict(
-                    "sys.modules",
-                    {"shazamio": SimpleNamespace(Shazam=FakeShazam)},
-                ),
+                patch("shazamio.Shazam.recognize", return_value={"track": {"title": "Song", "subtitle": "Artist"}}),
             ):
                 result = await queue._recognize_music_from_source(
                     "https://www.tiktok.com/@a/video/123",
@@ -312,9 +304,6 @@ class MusicJobFinalizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.state, "ready")
 
 class MusicRecognitionTests(unittest.TestCase):
-    def test_uses_non_overlapping_fifteen_second_chunks(self) -> None:
-        self.assertEqual(list(_music_chunk_starts(31)), [0, 15, 30])
-
     def test_only_adjacent_duplicate_tracks_are_removed(self) -> None:
         tracks = []
         result = {"track": {"title": "Song", "subtitle": "Artist"}}

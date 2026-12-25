@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from utils.messages import DOWNLOAD_ERROR
-from services import settings
+from services import settings, analytics, queue, music_clips as clips
+from services import music_recognition as music
 from aiogram import Bot, F, Router
-from aiogram.enums import ChatType, MessageEntityType
+from aiogram.enums import ChatType, MessageEntityType, ParseMode
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters
 
 from services.post_media import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
@@ -82,6 +83,35 @@ async def _requested_media(message: Message, bot: Bot):
     return {"attachment": file, "is_video": is_video, "source_id": source.message_id}
 
 
+def clip_reply(message: Message):
+    if (not message.text or message.text.startswith("/") or not message.reply_to_message
+            or not message.from_user or message.from_user.is_bot):
+        return False
+    source = clips.resolve(message.from_user.id, message.chat.id, message.reply_to_message.message_id)
+    return {"clip_source": source} if source else False
+
+
+@router.message(clip_reply)
+async def handle_clip_reply(message: Message, bot: Bot, session, clip_source: clips.Source):
+    platform = analytics.platform_for(clip_source.url) if clip_source.url else "telegram"
+    if reason := settings.blocked(platform, music=True):
+        await message.answer(reason)
+        return
+    try:
+        clip = clips.parse(message.text)
+        if clip_source.duration and clip.end > clip_source.duration:
+            raise ValueError("Отрывок выходит за пределы записи.")
+    except ValueError as error:
+        prompt = await message.reply(f"{error}\n{clips.PROMPT}", parse_mode=ParseMode.HTML)
+        clips.bind(message.from_user.id, prompt, clip_source)
+        return
+    status = await message.reply(ACTIONS["music"][1])
+    if clip_source.file_id:
+        await process_media(bot, status, clip_source.file_id, "music", user_id=message.from_user.id, clip=clip)
+    elif not await queue.enqueue_music_clip(session, message.from_user.id, status, clip_source, clip):
+        await status.edit_text(queue.QUEUE_LIMIT_MESSAGE)
+
+
 @router.message(_requested_media)
 async def handle_attachment(message: Message, bot: Bot, attachment, is_video: bool, source_id: int):
     reply = ReplyParameters(message_id=source_id, allow_sending_without_reply=True)
@@ -89,7 +119,13 @@ async def handle_attachment(message: Message, bot: Bot, attachment, is_video: bo
         await message.answer(DOWNLOAD_ERROR, reply_parameters=reply)
         return
     private = message.chat.type == ChatType.PRIVATE
+    too_long = (getattr(attachment, "duration", None) or 0) > music.MAX_SECONDS
+    source = clips.Source(file_id=attachment.file_id, duration=getattr(attachment, "duration", None))
     if not is_video and not private:
+        if too_long:
+            prompt = await message.answer(music.TOO_LONG, reply_parameters=reply, parse_mode=ParseMode.HTML)
+            clips.bind(message.from_user.id, prompt, source)
+            return
         status = await message.answer(ACTIONS["music"][1], reply_parameters=reply)
         await process_media(bot, status, attachment.file_id, "music", user_id=message.from_user.id)
         return
@@ -98,15 +134,20 @@ async def handle_attachment(message: Message, bot: Bot, attachment, is_video: bo
     actions = tuple(action for action in ACTIONS
                     if (is_video or action in ("music", "voice"))
                     and (private or action != "voice")
-                    and (action != "music" or settings.get("music")))
+                    and (action != "music" or (settings.get("music") and not too_long)))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=ACTIONS[action][0], callback_data=f"attachment:{action}:{token}")]
         for action in actions
     ])
+    prompt = f"Что сделать с видео?\nКружок — первые {settings.get('note')} секунд." if is_video else "Что сделать с аудио?"
+    if too_long and settings.get("music"):
+        prompt += f"\n{music.TOO_LONG}"
     menu = await message.answer(
-        f"Что сделать с видео?\nКружок — первые {settings.get('note')} секунд." if is_video else "Что сделать с аудио?",
-        reply_markup=keyboard, reply_parameters=reply,
+        prompt,
+        reply_markup=keyboard, reply_parameters=reply, parse_mode=ParseMode.HTML,
     )
+    if too_long and settings.get("music"):
+        clips.bind(message.from_user.id, menu, source)
     if len(_menus) >= MAX_MENUS:
         _menus.pop(next(iter(_menus))).expiry.cancel()
     expiry = asyncio.get_running_loop().call_later(MENU_TTL_SECONDS, _menus.pop, token, None)

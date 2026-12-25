@@ -42,7 +42,7 @@ from gallery_dl.extractor.tiktok import TiktokPostExtractor, TiktokVmpostExtract
 
 from db.session import SessionLocal
 from db.models import AlbumCache, DownloadQueue, MusicRequest
-from services import music_context
+from services import music_context, music_recognition as music, music_clips as clips
 from caption import CAPTION_LIMIT, build_caption, source_link
 from services import settings, telemetry, inline_voice, analytics, youtube_retry
 from services.media_cache import (
@@ -115,8 +115,6 @@ MAX_MEDIA_GROUP_PARTS = 10
 MEDIA_GROUP_TIMEOUT_PER_PART_SECONDS = 120
 MAX_QUALITY_OPTIONS = 6
 MAX_ACTIVE_DOWNLOADS_PER_USER = 2
-MUSIC_CHUNK_SECONDS = 15
-MUSIC_RECOGNITION_TIMEOUT_SECONDS = 15
 MUSIC_MESSAGE_LIMIT = 4096
 MUSIC_JOB_PREFIX = "music:"
 MUSIC_PAGE_PREFIX = "music_page:"
@@ -250,6 +248,19 @@ class QueueJob:
             self.inline_message_id
             and self.inline_message_id.startswith(MUSIC_JOB_PREFIX)
         )
+
+    @property
+    def music_token(self) -> str:
+        return (self.inline_message_id or "").removeprefix(MUSIC_JOB_PREFIX).partition(":")[0]
+
+    @property
+    def music_clip(self) -> clips.Clip | None:
+        # Persist the requested interval in the existing music:<token> queue payload.
+        _, _, times = (self.inline_message_id or "").removeprefix(MUSIC_JOB_PREFIX).partition(":")
+        if not times:
+            return None
+        start, end = times.split(":")
+        return clips.Clip(int(start), int(end))
 
 
 @dataclass(frozen=True)
@@ -989,10 +1000,17 @@ def _extract_dimensions(info: dict[str, object]) -> tuple[int | None, int | None
     return None, None
 
 
+def _check_music_length(info: dict, *, incomplete=False) -> None:
+    if (_to_float(info.get("duration")) or 0) > music.MAX_SECONDS:
+        raise music.TooLong
+
+
 def _ydl_download(
     url: str,
     outtmpl: str,
     format_id: str | None = None,
+    *,
+    music_only: bool = False,
 ) -> tuple[str | None, int | None, int | None, str | None, float | None]:
     """Скачивает лучший вариант с аудио и возвращает метаданные источника."""
     # noinspection SpellCheckingInspection
@@ -1005,6 +1023,8 @@ def _ydl_download(
                 "format": format_id or DEFAULT_FORMAT,
                 "max_filesize": settings.source_limit(),
             }
+            if music_only:
+                opts["match_filter"] = _check_music_length
             try:
                 info = _extract_ydl(url, opts, download=True)
                 if not info:
@@ -1017,7 +1037,7 @@ def _ydl_download(
                 raw_desc = info.get("description")
                 description = str(raw_desc) if raw_desc else None
                 return vid, width, height, description, _to_float(info.get("duration"))
-            except VideoTooLargeError:
+            except (VideoTooLargeError, music.TooLong):
                 raise
             except Exception as error:
                 last_error = error
@@ -1796,13 +1816,15 @@ def _download_media(
     slideshow_path: Path,
     format_id: str | None = None,
     metrics: JobStageMetrics | None = None,
+    *,
+    music_only: bool = False,
 ) -> tuple[str | None, int | None, int | None, str | None, float | None]:
     if metrics is not None:
         metrics.download_backend = "url"
     try:
-        downloaded = _ydl_download(url, outtmpl, format_id)
+        downloaded = _ydl_download(url, outtmpl, format_id, music_only=music_only)
         return downloaded
-    except VideoTooLargeError:
+    except (VideoTooLargeError, music.TooLong):
         raise
     except Exception as error:
         logging.info("yt-dlp не скачал медиа, используем fallback: %s", error)
@@ -1864,10 +1886,12 @@ def _convert_download(
     subprocess.run(command, check=True, capture_output=True, timeout=300 if input_options else None)
 
 
-def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
+def _download_post_ytdlp(url: str, directory: Path, *, music_only=False) -> DownloadedPost:
     directory.mkdir()
 
     def reject_live(info: dict, *, incomplete: bool = False) -> str | None:
+        if music_only:
+            _check_music_length(info)
         return "Трансляция ещё идёт" if info.get("is_live") else None
 
     oversized = False
@@ -1917,7 +1941,7 @@ def _download_post_ytdlp(url: str, directory: Path) -> DownloadedPost:
     return DownloadedPost()
 
 
-def _download_post(url: str, directory: Path) -> DownloadedPost:
+def _download_post(url: str, directory: Path, *, music_only=False) -> DownloadedPost:
     if is_threads_url(url):
         return download_threads_post(url, directory)
 
@@ -1929,7 +1953,7 @@ def _download_post(url: str, directory: Path) -> DownloadedPost:
         or parts.path.startswith(("/reel/", "/watch", "/i/spaces/"))
     )
     if prefers_video:
-        post = _download_post_ytdlp(url, directory / "video")
+        post = _download_post_ytdlp(url, directory / "video", music_only=music_only)
         if post.files or analytics.platform_for(url) == "youtube":
             return post
 
@@ -1937,7 +1961,7 @@ def _download_post(url: str, directory: Path) -> DownloadedPost:
     gallery.mkdir()
     post = download_gallery_post(url, gallery)
     if not prefers_video and not post.files and (not post.description or post.skipped):
-        fallback = _download_post_ytdlp(url, directory / "video")
+        fallback = _download_post_ytdlp(url, directory / "video", music_only=music_only)
         if fallback.files:
             return fallback
     return post
@@ -2760,12 +2784,6 @@ def can_attach_music_link(without_description: bool) -> bool:
     return settings.get("music") and not without_description
 
 
-def _music_chunk_starts(duration: float) -> range:
-    if duration <= 0:
-        return range(0)
-    return range(0, math.ceil(duration), MUSIC_CHUNK_SECONDS)
-
-
 def _format_music_timestamp(seconds: int) -> str:
     minutes, seconds = divmod(seconds, 60)
     hours, minutes = divmod(minutes, 60)
@@ -2862,21 +2880,6 @@ def _probe_duration(video_path: Path) -> float | None:
     return _probe_media(video_path).duration
 
 
-def _extract_music_chunk(video_path: Path, start: int, output_path: Path, *input_options: str) -> None:
-    subprocess.run(
-        [
-            FFMPEG_EXE, "-loglevel", "error", "-y",
-            "-ss", str(start), "-t", str(MUSIC_CHUNK_SECONDS), *input_options, "-i", str(video_path),
-            "-vn", "-map", "0:a:0", "-ac", "1", "-ar", "16000",
-            "-c:a", "pcm_s16le", str(output_path),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        timeout=30,
-    )
-
-
 async def run_media_work(function, *args, **kwargs):
     """Keep the working directory alive until the FFmpeg thread has stopped."""
     task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
@@ -2893,63 +2896,41 @@ async def _recognize_music_tracks(
     metrics: JobStageMetrics | None = None,
     *,
     input_options: tuple[str, ...] = (),
+    clip: clips.Clip | None = None,
 ) -> str | None:
-    """Recognize sequential 15-second audio chunks without risking video delivery."""
+    """Keep the original text / no match / service failure delivery contract."""
     try:
-        from shazamio import Shazam
-        if (
-            not isinstance(duration, (int, float))
-            or not math.isfinite(duration)
-            or duration <= 0
-        ):
-            loop = asyncio.get_running_loop()
+        if not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration <= 0:
             with _job_stage(metrics, "prepare"):
-                duration = await loop.run_in_executor(None, _probe_duration, video_path)
-        if duration is None or duration <= 0:
-            logging.info("Не удалось определить длительность для распознавания музыки: %s", video_path)
+                duration = (await run_media_work(_probe_media, video_path, input_options)).duration
+        if not duration or not math.isfinite(duration) or duration <= 0:
+            telemetry.music_error("format")
             return None
-
-        tracks: list[MusicTrack] = []
-        audio_chunks = 0
-        successful_responses = 0
-        with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix="recognize_") as temp_dir:
-            recognizer = Shazam(segment_duration_seconds=MUSIC_CHUNK_SECONDS)
-            for start in _music_chunk_starts(duration):
-                chunk_path = Path(temp_dir) / f"{start:06d}.wav"
-                try:
-                    with _job_stage(metrics, "prepare"):
-                        await run_media_work(
-                            _extract_music_chunk, video_path, start, chunk_path, *input_options
-                        )
-                except subprocess.CalledProcessError:
-                    chunk_path.unlink(missing_ok=True)
-                    logging.debug("В ролике нет читаемой аудиодорожки: %s", video_path)
-                    continue
-                audio_chunks += 1
-
-                try:
-                    with _job_stage(metrics, "inspect"):
-                        response = await asyncio.wait_for(
-                            recognizer.recognize(str(chunk_path)),
-                            timeout=MUSIC_RECOGNITION_TIMEOUT_SECONDS,
-                        )
-                except Exception as error:  # Recognition is strictly best-effort.
-                    logging.info("Не удалось распознать музыку на %s: %s", chunk_path.name, error)
-                else:
-                    successful_responses += 1
-                    _add_music_track(tracks, start, response)
-                finally:
-                    chunk_path.unlink(missing_ok=True)
-
-        if not audio_chunks:
-            # Uploaded media was already probed for an audio stream.
-            return None if input_options else ""
-        if not successful_responses:
-            return None
-        return _format_music_tracks(tracks) or ""
-    except Exception as error:  # Initialization and FFmpeg failures are also non-fatal.
-        logging.warning("Распознавание музыки пропущено для %s: %s", video_path, error)
+        if clip and clip.end > duration:
+            return clips.OUTSIDE
+        if not clip and duration > music.MAX_SECONDS:
+            return music.TOO_LONG
+        result = await music.scan(
+            FFMPEG_EXE, video_path, input_options, lambda name: _job_stage(metrics, name), clip,
+        )
+    except music.TooLong:
+        return music.TOO_LONG
+    except Exception as error:
+        logging.warning("Music recognition failed (%s)", type(error).__name__)
+        telemetry.music_error("conversion" if isinstance(error, OSError) else "recognition")
         return None
+
+    for reason, count in result.errors.items():
+        telemetry.music_error(reason, count)
+    if result.misses:
+        telemetry.delivered("music_miss", count=result.misses)
+    tracks: list[MusicTrack] = []
+    for start, response in sorted(result.hits, key=lambda hit: hit[0]):
+        _add_music_track(tracks, start + (clip.start if clip else 0), response)
+    text = _format_music_tracks(tracks)
+    if result.errors:
+        return f"{text}\n\n{music.PARTIAL}" if text else None
+    return text or ""
 
 
 async def update_music_request_message(
@@ -3037,31 +3018,33 @@ async def _recognize_music_from_source(
     format_id: str | None,
     *,
     metrics: JobStageMetrics | None = None,
+    clip: clips.Clip | None = None,
 ) -> str | None:
     """Download only after a button press, then clean the temporary source file."""
     if uses_post_downloader(tiktok_link):
         try:
             with tempfile.TemporaryDirectory(dir=VIDEO_DIR, prefix=f"{filename}_parts_") as folder:
                 with _job_stage(metrics, "download"):
-                    post = await asyncio.to_thread(_download_post, tiktok_link, Path(folder))
-                    audio = await asyncio.to_thread(_first_post_audio, post.files)
-                return await _recognize_music_tracks(audio, None, metrics) if audio else None
+                    post = await run_media_work(_download_post, tiktok_link, Path(folder), music_only=clip is None)
+                    audio = await run_media_work(_first_post_audio, post.files)
+                return await _recognize_music_tracks(audio, None, metrics, clip=clip) if audio else None
+        except music.TooLong:
+            return music.TOO_LONG
         except Exception as error:
             logging.info("Не удалось скачать публикацию для распознавания музыки: %s", error)
             return None
     outtmpl = str(VIDEO_DIR / f"{filename}.%(ext)s")  # cspell:disable-line
     slideshow_path = VIDEO_DIR / f"{filename}.mp4"
     try:
-        loop = asyncio.get_running_loop()
         with _job_stage(metrics, "download"):
-            _, _, _, _, duration = await loop.run_in_executor(
-                None,
+            _, _, _, _, duration = await run_media_work(
                 _download_media,
                 tiktok_link,
                 outtmpl,
                 slideshow_path,
                 format_id,
                 metrics,
+                music_only=clip is None,
             )
         matches = [
             path for path in VIDEO_DIR.glob(f"{filename}.*")
@@ -3069,7 +3052,9 @@ async def _recognize_music_from_source(
         ]
         if not matches:
             return None
-        return await _recognize_music_tracks(matches[0], duration, metrics)
+        return await _recognize_music_tracks(matches[0], duration, metrics, clip=clip)
+    except music.TooLong:
+        return music.TOO_LONG
     except Exception as error:
         logging.info("Не удалось скачать ролик для распознавания музыки: %s", error)
         return None
@@ -3186,6 +3171,43 @@ async def _finish_music_job(
     return await _retry_finalization_transaction(job_id, "finish_music", finish)
 
 
+async def _offer_music_clip(bot: Bot, request: MusicRequestSnapshot, notice: str) -> None:
+    if request.inline_message_id:
+        username = await _get_music_bot_username(bot)
+        markup = None
+        if username:
+            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text="🎵 Выбрать отрывок", url=f"https://t.me/{username}?start=clip_{request.token}",
+            )]])
+        await update_music_request_message(
+            bot, request, "🎵 Запись длиннее 7 минут. Выберите отрывок в личном чате с ботом.",
+            reply_markup=markup,
+        )
+        return
+    if request.status_message_id:
+        clips.register(int(request.user_id), int(request.chat_id), request.status_message_id,
+                       clips.Source(url=request.tiktok_link, format_id=request.format_id))
+    await update_music_request_message(bot, request, notice)
+
+
+async def enqueue_music_clip(session: AsyncSession, user_id: int, status, source: clips.Source,
+                             clip: clips.Clip) -> bool:
+    token = uuid.uuid4().hex
+    chat_id = str(status.chat.id)
+    session.add(MusicRequest(
+        token=token, user_id=str(user_id), chat_id=chat_id, status_message_id=status.message_id,
+        tiktok_link=source.url, format_id=source.format_id, state="queued",
+    ))
+    item = DownloadQueue(
+        chat_id=chat_id, filename=f"music_{uuid.uuid4().hex}", tiktok_link=source.url,
+        format_id=source.format_id, inline_message_id=f"{MUSIC_JOB_PREFIX}{token}:{clip.start}:{clip.end}",
+    )
+    if await enqueue_download(session, item, str(user_id)):
+        return True
+    await session.rollback()
+    return False
+
+
 async def _process_music_job(
     bot: Bot,
     job: QueueJob,
@@ -3207,17 +3229,18 @@ async def _process_music_job(
             if request.inline_message_id and analytics.platform_for(request.tiktok_link) == "youtube":
                 await _finish_music_job(job.id, token, None, retry=False)
                 return
-            music_tracks = await _recognize_music_from_source(
-                request.tiktok_link,
-                job.filename,
-                request.format_id,
-                metrics=metrics,
-            )
+            clip = job.music_clip
+            key = music.cache_key(request.tiktok_link, request.format_id, clip)
+            music_tracks = music.lookup(key)
             if music_tracks is None:
-                result_text = DOWNLOAD_ERROR
-                retry = True
+                music_tracks = await _recognize_music_from_source(
+                    request.tiktok_link, job.filename, request.format_id, metrics=metrics, clip=clip,
+                )
+                music.remember(key, music_tracks)
             else:
-                result_text = ""
+                telemetry.delivered("music_cache")
+            retry = music_tracks is None
+            result_text = music.FAILED
 
             request = await _finish_music_job(
                 job.id,
@@ -3237,6 +3260,9 @@ async def _process_music_job(
         if request is None:
             return
         with metrics.stage("delivery"):
+            if music_tracks in clips.NOTICES:
+                await _offer_music_clip(bot, request, music_tracks)
+                return
             telemetry.delivered("recognition")
             if music_tracks:
                 telemetry.delivered("match")
@@ -4578,7 +4604,7 @@ async def process_queue(bot: Bot) -> None:
                     if platform in settings.RETIRED:
                         telemetry.fail("unsupported")
                         if job.is_music:
-                            token = job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX)
+                            token = job.music_token
                             request = await _finish_music_job(job.id, token, None, retry=False)
                             if request:
                                 await update_music_request_message(bot, request, DOWNLOAD_ERROR, include_source=False)
@@ -4595,7 +4621,7 @@ async def process_queue(bot: Bot) -> None:
                         await _process_music_job(
                             bot,
                             job,
-                            job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
+                            job.music_token,
                         )
                     elif job.direct_mode in CONVERTED_DOWNLOAD_MODES or job.inline_conversion:
                         await _process_converted_download(bot, job)
@@ -4619,7 +4645,7 @@ async def _drop_failed_job(job: QueueJob) -> None:
         if job.is_music:
             await _finish_music_job(
                 job.id,
-                job.inline_message_id.removeprefix(MUSIC_JOB_PREFIX),
+                job.music_token,
                 None,
                 retry=True,
             )

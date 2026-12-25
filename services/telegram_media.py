@@ -15,6 +15,7 @@ from aiogram.types import BufferedInputFile, FSInputFile, Message, ReplyParamete
 
 from utils.messages import DOWNLOAD_ERROR
 from services import queue, settings, telemetry
+from services import music_recognition as music, music_clips as clips
 
 # Only self-contained media containers. In particular, never open playlists.
 INPUT_OPTIONS = (
@@ -22,7 +23,6 @@ INPUT_OPTIONS = (
     "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,flv,asf,mp3,aac,ogg,wav,flac,amr",
 )
 MAX_PENDING_JOBS = 32
-RECOGNITION_TIMEOUT = 300
 _pending_jobs: Counter[int] = Counter()
 
 
@@ -31,19 +31,21 @@ def too_large(size: int | None) -> bool:
     return size is not None and size > limit
 
 
-async def _recognize(status: Message, source: Path, duration: float | None) -> None:
+async def _recognize(status: Message, source: Path, duration: float | None, *,
+                     user_id: int, file_id: str, clip: clips.Clip | None) -> None:
     if not duration or not math.isfinite(duration) or duration <= 0:
         await status.edit_text(DOWNLOAD_ERROR)
         return
-    tracks = await asyncio.wait_for(
-        queue._recognize_music_tracks(source, duration, input_options=INPUT_OPTIONS),
-        timeout=RECOGNITION_TIMEOUT,
-    )
+    tracks = await queue._recognize_music_tracks(source, duration, input_options=INPUT_OPTIONS, clip=clip)
+    if tracks in clips.NOTICES:
+        clips.bind(user_id, status, clips.Source(file_id=file_id, duration=duration))
+        await status.edit_text(tracks, parse_mode=ParseMode.HTML)
+        return
     telemetry.delivered("recognition")
     if tracks:
         telemetry.delivered("match")
     if tracks is None:
-        await status.edit_text("❌ Не удалось распознать музыку. Попробуйте ещё раз.")
+        await status.edit_text(music.FAILED)
     elif not tracks:
         await status.edit_text("Музыка не найдена.")
     else:
@@ -67,7 +69,8 @@ async def _recognize(status: Message, source: Path, duration: float | None) -> N
                 logging.warning("Не удалось отправить полный список треков")
 
 
-async def _process_file(bot: Bot, status: Message, source: Path, action: str) -> None:
+async def _process_file(bot: Bot, status: Message, source: Path, action: str, *,
+                        user_id: int, file_id: str, clip: clips.Clip | None) -> None:
     probe = await queue.run_media_work(queue._probe_media, source, INPUT_OPTIONS)
     if not (probe.has_video or probe.has_audio) or (action == "note" and not probe.has_video):
         telemetry.fail("unsupported")
@@ -78,7 +81,7 @@ async def _process_file(bot: Bot, status: Message, source: Path, action: str) ->
         await status.edit_text(DOWNLOAD_ERROR)
         return
     if action == "music":
-        await _recognize(status, source, probe.duration)
+        await _recognize(status, source, probe.duration, user_id=user_id, file_id=file_id, clip=clip)
         return
 
     audio = action == "audio"
@@ -115,7 +118,8 @@ async def _process_file(bot: Bot, status: Message, source: Path, action: str) ->
         logging.warning("Не удалось удалить статус обработки вложения", exc_info=True)
 
 
-async def process_media(bot: Bot, status: Message, file_id: str, action: str, *, user_id: int) -> None:
+async def process_media(bot: Bot, status: Message, file_id: str, action: str, *, user_id: int,
+                        clip: clips.Clip | None = None) -> None:
     """Process a Telegram attachment once, keeping only active work in memory."""
     if _pending_jobs[user_id] >= settings.get("jobs"):
         await status.edit_text(queue.QUEUE_LIMIT_MESSAGE)
@@ -147,7 +151,7 @@ async def process_media(bot: Bot, status: Message, file_id: str, action: str, *,
                     telemetry.fail("size")
                     await status.edit_text(DOWNLOAD_ERROR)
                     return
-                await _process_file(bot, status, source, action)
+                await _process_file(bot, status, source, action, user_id=user_id, file_id=file_id, clip=clip)
     except Exception as error:
         logging.warning("Ошибка обработки вложения %s (%s)", action, type(error).__name__)
         await status.edit_text(DOWNLOAD_ERROR)

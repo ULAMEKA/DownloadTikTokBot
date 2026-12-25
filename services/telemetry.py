@@ -25,6 +25,7 @@ class Delivery:
     cached: bool = False
     counts: Counter = field(default_factory=Counter)
     retries: Counter = field(default_factory=Counter)
+    music_errors: Counter = field(default_factory=Counter)
     recoveries: int = 0
     stages: Counter = field(default_factory=Counter)
 
@@ -35,6 +36,11 @@ _current = ContextVar("delivery", default=None)
 def retry(reason):
     if current := _current.get():
         current.retries[reason] += 1
+
+
+def music_error(reason, count=1):
+    if current := _current.get():
+        current.music_errors[reason] += count
 
 
 def recovered():
@@ -87,7 +93,7 @@ async def track(url, entry, mode, *, platform=None):
     finally:
         _current.reset(token)
         elapsed = round((time.monotonic() - started) * 1000)
-        if current.counts or current.reason:
+        if current.counts or current.reason or current.music_errors:
             from services import analytics
             events = []
             if mode != "recognition":
@@ -96,6 +102,8 @@ async def track(url, entry, mode, *, platform=None):
                                dict(fields, reason=current.reason, size=current.size, elapsed_ms=elapsed)))
             events.extend(("retry", dict(fields, reason=reason, value=n))
                           for reason, n in current.retries.items())
+            events.extend(("music_error", dict(fields, reason=reason, value=n))
+                          for reason, n in current.music_errors.items())
             if current.recoveries:
                 events.append(("recovered", dict(fields, value=current.recoveries)))
             if current.cached:
