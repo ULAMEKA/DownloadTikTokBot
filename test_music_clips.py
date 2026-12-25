@@ -5,7 +5,7 @@ import wave
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 from shazamio import Shazam
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -127,3 +127,37 @@ class ClipTests(unittest.IsolatedAsyncioTestCase):
                 await command_router.start_handler(start, None)
                 self.assertEqual('Пример:' in self.bot.await_args.args[0].text, user == USER)
             self.assertEqual(clips.resolve(42, 42, 78).url, url)
+
+    async def test_retry_button_on_matches_and_misses(self):
+        for text in ('', '🎵 Треки\n• 00:00 — A'):
+            for inline in (None, 'inline'):
+                req = queue.MusicRequestSnapshot('c'*32, '42', '42', 78, inline,
+                                                 'https://x.com/demo/status/123', None, 'done', text)
+                with patch.object(queue, '_get_music_bot_username', return_value='DemoBot'):
+                    await queue.show_music_request_result(self.bot, req, text)
+                kwargs = self.bot.edit_message_text.await_args.kwargs
+                self.assertIn('Если нужная музыка не распозналась', kwargs['text'])
+                self.assertTrue(kwargs['text'].endswith(clips.EXAMPLES))
+                button = kwargs['reply_markup'].inline_keyboard[-1][0]
+                self.assertIn('Распознать по фрагменту', button.text)
+                if inline:
+                    self.assertIn('start=clip_', button.url)
+                else:
+                    self.assertEqual(button.callback_data, 'music_fragment')
+                    self.assertEqual(clips.resolve(42, 42, 78).url, req.tiktok_link)
+
+    async def test_fragment_callback_only_prompts_original_requester(self):
+        source = clips.Source(file_id='file', duration=120)
+        clips.bind(42, self.message(), source)
+        for user in [dict(USER, id=43), USER]:
+            callback = CallbackQuery.model_validate({
+                'id': 'q', 'from': user, 'chat_instance': 'chat',
+                'message': self.message(), 'data': clips.PICK,
+            }, context={'bot': self.bot})
+            await handler.router.propagate_event('callback_query', callback, bot=self.bot)
+            if user != USER:
+                self.assertTrue(self.bot.await_args.args[0].show_alert)
+                self.assertIsNone(clips.resolve(43, 42, 78))
+            else:
+                self.assertIn('Пример:', self.bot.await_args.args[0].text)
+                self.assertEqual(clips.resolve(42, 42, 78), source)

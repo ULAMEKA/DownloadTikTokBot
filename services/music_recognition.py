@@ -13,7 +13,6 @@ from time import monotonic
 from aiohttp import ClientError
 from services.music_clips import Clip, MAX_SECONDS, NOTICES, TOO_LONG
 
-PARTIAL = "⚠️ Запись проверена не полностью. Часть треков могла не попасть в список."
 FAILED = "❌ Не удалось распознать музыку. Попробуйте ещё раз."
 WINDOW = 12
 RATE = 16000
@@ -39,7 +38,7 @@ def lookup(key: bytes) -> str | None:
 
 
 def remember(key: bytes, text: str | None) -> None:
-    if not text or text in NOTICES or text.endswith(PARTIAL):
+    if not text or text in NOTICES:
         return
     if len(_results) >= 128:
         _results.pop(next(iter(_results)))
@@ -97,7 +96,7 @@ class Scan:
     completed: bool = False
 
     @property
-    def warn_partial(self) -> bool:
+    def unreliable_miss(self) -> bool:
         # Fixed-rate PCM makes byte counts proportional to duration, even for a short tail.
         return not self.completed or self.failed_bytes * 5 > self.audio_bytes
 

@@ -5,8 +5,12 @@ import re
 from dataclasses import dataclass
 from time import monotonic
 
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
 MAX_SECONDS = 7 * 60
 EXAMPLES = "Пример:\n<pre>12:30–18:45</pre>\n<pre>1:02:00–1:09:00</pre>"
+RESULT_HINT = "Если нужная музыка не распозналась, попробуйте указать отрезок времени.\n\n" + EXAMPLES
+PICK = "music_fragment"
 PROMPT = (
     "Ответьте на это сообщение, указав начало и конец отрывка до 7 минут. "
     "Выбрать отрывок можно в течение 10 минут.\n\n" + EXAMPLES
@@ -54,6 +58,14 @@ class Source:
 
 
 pending: dict[tuple[int, int, int], tuple[float, Source]] = {}
+
+
+def markup(*, url: str | None = None, navigation: InlineKeyboardMarkup | None = None):
+    rows = list(navigation.inline_keyboard) if navigation else []
+    rows.append([InlineKeyboardButton(
+        text="🎵 Распознать по фрагменту", url=url, callback_data=None if url else PICK,
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _expire(key, deadline):

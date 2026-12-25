@@ -24,6 +24,7 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
         directory.start()
         self.addCleanup(directory.stop)
         self.status = SimpleNamespace(
+            message_id=57,
             chat=SimpleNamespace(id=42), is_topic_message=True, message_thread_id=17,
             edit_text=AsyncMock(), delete=AsyncMock(),
             answer=AsyncMock(), answer_document=AsyncMock(),
@@ -153,6 +154,8 @@ class TelegramMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("59: ", self.status.answer.await_args.args[0])
             await self.process("music")
             self.assertIn("не найдена", self.status.edit_text.await_args.args[0])
+            self.assertIn("Пример:", self.status.edit_text.await_args.args[0])
+            self.assertTrue(self.status.edit_text.await_args.kwargs["reply_markup"].inline_keyboard)
             await self.process("music")
             self.assertIn("Не удалось", self.status.edit_text.await_args.args[0])
 

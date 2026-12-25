@@ -49,6 +49,8 @@ Telegram-бот на `aiogram` для загрузки видео из TikTok и
   6 секунд или изменением скорости на 5% для короткой записи. Полные списки треков
   по ссылкам хранятся в памяти до часа (128 записей). Вложения Telegram не кэшируются.
   В разделе «Функции» видны ошибки распознавания и число фрагментов без совпадений.
+- После распознавания кнопка «🎵 Распознать по фрагменту» позволяет повторить
+  поиск на выбранном участке. Ошибки отдельных проверок видны в статистике.
 - Для длинного видео или аудио ответьте на сообщение бота диапазоном времени,
   например `12:30–18:45` или `1:02:00–1:09:00`. Отрывок может длиться до 7 минут
   включительно. Подойдут дефис и тире. Ввести диапазон можно в течение 10 минут,
@@ -336,6 +338,8 @@ Deno или совместимую версию Node.js в `PATH`.
   speed change for short clips. Only complete link matches are cached in memory
   for one hour (128 entries). Telegram uploads bypass this cache. The features
   report includes recognition errors and unmatched windows.
+- After recognition, select “🎵 Распознать по фрагменту” to search a specific
+  interval again. Individual recognition errors remain in the admin report.
 - For longer audio or video, reply to the bot's prompt within 10 minutes with
   a range such as `12:30–18:45` or `1:02:00–1:09:00` (up to 7 minutes inclusive).
   Hyphens and dashes work. Inline requests open a private chat. Track timestamps
